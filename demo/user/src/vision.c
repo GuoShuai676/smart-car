@@ -1,4 +1,5 @@
 #include "vision.h"
+#include <math.h>
 #include <string.h>
 
 typedef struct
@@ -11,10 +12,69 @@ AT_DTCM_SECTION_ALIGN(uint8 vision_bin[IMG_H][IMG_W], 32);
 AT_DTCM_SECTION_ALIGN(uint8 vision_vis[IMG_H][IMG_W], 32);
 float         vision_left_pts[VISION_MAX_PTS][2];
 float         vision_right_pts[VISION_MAX_PTS][2];
-int16         vision_left_num  = 0;
-int16         vision_right_num = 0;
+int16         vision_left_num      = 0;
+int16         vision_right_num     = 0;
+float         vision_left_ipm[VISION_MAX_PTS][2];
+float         vision_right_ipm[VISION_MAX_PTS][2];
+int16         vision_left_ipm_num  = 0;
+int16         vision_right_ipm_num = 0;
 VisionRowInfo vision_rows[IMG_H];
 VisionStatus  vision_status;
+
+/* 逆透视单应矩阵：原图 (x, y) -> 俯视图 (X, Y)，45cm 十字标定，1 像素 = 1 cm，中心 (94, 80) */
+static const float s_ipm_rot[3][3] = {
+    {  5.883634f,  14.132596f, -432.072775f },
+    {  0.461853f,  22.482444f, -571.952814f },
+    {  0.001666f,   0.151409f,    1.000000f }
+};
+
+uint8 Vision_PointToIPM(float src_x, float src_y, float *dst_x, float *dst_y)
+{
+    float w = s_ipm_rot[2][0] * src_x + s_ipm_rot[2][1] * src_y + s_ipm_rot[2][2];
+    float x, y;
+    if (fabsf(w) < 1.0e-4f)
+    {
+        return 0U;
+    }
+    x = (s_ipm_rot[0][0] * src_x + s_ipm_rot[0][1] * src_y + s_ipm_rot[0][2]) / w;
+    y = (s_ipm_rot[1][0] * src_x + s_ipm_rot[1][1] * src_y + s_ipm_rot[1][2]) / w;
+    if (x < 0.0f || x >= (float)IMG_W || y < 0.0f || y >= (float)IMG_H)
+    {
+        return 0U;
+    }
+    *dst_x = x;
+    *dst_y = y;
+    return 1U;
+}
+
+/* 仅对左右迷宫爬出的边线点集做逆透视映射（不整图映射，省算力） */
+static void Vision_TransformEdgesIPM(void)
+{
+    int16 i;
+    float ox, oy;
+
+    vision_left_ipm_num = 0;
+    for (i = 0; i < vision_left_num; i++)
+    {
+        if (Vision_PointToIPM(vision_left_pts[i][0], vision_left_pts[i][1], &ox, &oy))
+        {
+            vision_left_ipm[vision_left_ipm_num][0] = ox;
+            vision_left_ipm[vision_left_ipm_num][1] = oy;
+            vision_left_ipm_num++;
+        }
+    }
+
+    vision_right_ipm_num = 0;
+    for (i = 0; i < vision_right_num; i++)
+    {
+        if (Vision_PointToIPM(vision_right_pts[i][0], vision_right_pts[i][1], &ox, &oy))
+        {
+            vision_right_ipm[vision_right_ipm_num][0] = ox;
+            vision_right_ipm[vision_right_ipm_num][1] = oy;
+            vision_right_ipm_num++;
+        }
+    }
+}
 
 static inline int16 ClampCol(int16 x)
 {
@@ -727,10 +787,47 @@ static void Vision_CalcMidError(void)
     vision_status.mid_error = (cnt > 0.0f) ? (sum / cnt) : 0.0f;
 }
 
-/* 生成可视化叠加图：支持二值化底图或原灰度底图 + 左右边界与中线 */
+/* 生成可视化叠加图：支持二值化底图、原灰度底图或边界逆透视俯视图 */
 static void Vision_RenderOverlay(const uint8 src_gray[IMG_H][IMG_W])
 {
     int16 r, c;
+    if (vision_status.vis_mode == VISION_VIS_IPM)
+    {
+        int16 i;
+        memset(vision_vis, 20U, sizeof(vision_vis));
+
+        /* 画 45px 赛道标准宽竖向参考线（x = 94 +- 22）及中轴虚线 */
+        for (r = 0; r < IMG_H; r += 2)
+        {
+            vision_vis[r][72] = 70U;
+            vision_vis[r][116] = 70U;
+            if ((r & 3) == 0) vision_vis[r][94] = 55U;
+        }
+
+        /* 叠画逆透视后的左右边线点集（左=255纯白，右=175浅灰） */
+        for (i = 0; i < vision_left_ipm_num; i++)
+        {
+            int16 px = (int16)(vision_left_ipm[i][0] + 0.5f);
+            int16 py = (int16)(vision_left_ipm[i][1] + 0.5f);
+            if (px >= 1 && px < (IMG_W - 1) && py >= 0 && py < IMG_H)
+            {
+                vision_vis[py][px]     = 255U;
+                vision_vis[py][px - 1] = 255U;
+            }
+        }
+        for (i = 0; i < vision_right_ipm_num; i++)
+        {
+            int16 px = (int16)(vision_right_ipm[i][0] + 0.5f);
+            int16 py = (int16)(vision_right_ipm[i][1] + 0.5f);
+            if (px >= 1 && px < (IMG_W - 1) && py >= 0 && py < IMG_H)
+            {
+                vision_vis[py][px]     = 175U;
+                vision_vis[py][px + 1] = 175U;
+            }
+        }
+        return;
+    }
+
     if (vision_status.vis_mode == VISION_VIS_GRAY)
     {
         memcpy(vision_vis, src_gray, sizeof(vision_vis));
@@ -815,17 +912,32 @@ void Vision_Init(void)
     memset(vision_vis, 0, sizeof(vision_vis));
     memset(vision_left_pts, 0, sizeof(vision_left_pts));
     memset(vision_right_pts, 0, sizeof(vision_right_pts));
+    memset(vision_left_ipm, 0, sizeof(vision_left_ipm));
+    memset(vision_right_ipm, 0, sizeof(vision_right_ipm));
     memset(vision_rows, 0, sizeof(vision_rows));
     memset(&vision_status, 0, sizeof(vision_status));
     vision_left_num        = 0;
     vision_right_num       = 0;
+    vision_left_ipm_num    = 0;
+    vision_right_ipm_num   = 0;
     vision_status.offline  = VISION_OFFLINE_DEFAULT;
     vision_status.vis_mode = VISION_VIS_BINARY;
 }
 
 void Vision_SetVisMode(uint8 mode)
 {
-    vision_status.vis_mode = (mode != 0U) ? VISION_VIS_GRAY : VISION_VIS_BINARY;
+    if (mode == VISION_VIS_IPM)
+    {
+        vision_status.vis_mode = VISION_VIS_IPM;
+    }
+    else if (mode == VISION_VIS_GRAY)
+    {
+        vision_status.vis_mode = VISION_VIS_GRAY;
+    }
+    else
+    {
+        vision_status.vis_mode = VISION_VIS_BINARY;
+    }
 }
 
 void Vision_Process(const uint8 src_gray[IMG_H][IMG_W])
@@ -834,6 +946,7 @@ void Vision_Process(const uint8 src_gray[IMG_H][IMG_W])
     Vision_FindLongestWhiteAndSeeds();
     Vision_MazeTraceLeft();
     Vision_MazeTraceRight();
+    Vision_TransformEdgesIPM();
     Vision_ProjectMazeToRows();
     Vision_TriangularFilter();
     Vision_CalcMidError();
