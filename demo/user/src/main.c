@@ -2,12 +2,15 @@
 #include "wifi_link.h"
 #include "vision.h"
 #include "control.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 /* 灰度图像工作数组：放在高速 DTCM 并 64 字节对齐，与 CSI DMA 双缓冲隔离 */
 AT_DTCM_SECTION_ALIGN(uint8 gray_image[IMG_H][IMG_W], 64);
 volatile uint32 camera_frame_seq = 0;
+static uint8    s_imu_ready      = 0U;
+static float    s_gyro_z_bias    = 0.0f;
 
 /* 从逐飞 MT9V03X 的 CSI DMA 双缓冲安全取出完整一帧灰度图 */
 static uint8 Camera_FetchGrayImage(void)
@@ -69,12 +72,27 @@ static void Hardware_Init(void)
     /* 5. 转向舵机（C30），开机回实测中值 */
     pwm_init(SERVO_MOTOR_PWM, SERVO_MOTOR_FREQ, SERVO_MOTOR_DUTY(SERVO_CENTER));
 
-    /* 6. ESP32-S3-Zero 双向 SPI 接口、基础视觉与舵机 PD 初始化 */
+    /* 6. IMU660RA 六轴陀螺仪（默认 SPI_4: C20~C23，开机静置 0.2s 自动校 Z 轴零偏） */
+    if (imu660ra_init() == 0U)
+    {
+        float sum_gz = 0.0f;
+        uint16 k;
+        for (k = 0U; k < 100U; k++)
+        {
+            imu660ra_get_gyro();
+            sum_gz += imu660ra_gyro_transition(imu660ra_gyro_z);
+            system_delay_ms(2);
+        }
+        s_gyro_z_bias = sum_gz * 0.01f;
+        s_imu_ready   = 1U;
+    }
+
+    /* 7. ESP32-S3-Zero 双向 SPI 接口、基础视觉与舵机 PD 初始化 */
     WifiLink_Init();
     Vision_Init();
     Steer_Init();
 
-    /* 7. 中断优先级与周期控制定时器（5 ms） */
+    /* 8. 中断优先级与周期控制定时器（5 ms） */
     interrupt_set_priority(PIT_IRQn, 4);
     interrupt_set_priority(CSI_IRQn, 6);
     pit_us_init(CONTROL_PIT_CH, CONTROL_PIT_PERIOD_US);
@@ -148,12 +166,25 @@ int main(void)
         /* 周期控制节拍到达（5 ms） */
         if (pit_control_flag)
         {
+            float odom_step_cm = 0.5f * (float)(encoder_left + encoder_right) / ENCODER_COUNTS_PER_CM;
             pit_control_flag = 0;
             now_ms += (CONTROL_PIT_PERIOD_US / 1000U);
+            Vision_AddOdomCm(odom_step_cm);
+
+            if (s_imu_ready)
+            {
+                float gz_dps;
+                imu660ra_get_gyro();
+                gz_dps = imu660ra_gyro_transition(imu660ra_gyro_z) - s_gyro_z_bias;
+                if (fabsf(gz_dps) < 0.8f) gz_dps = 0.0f;
+                Vision_AddGyroYawDeg(gz_dps * 0.005f);
+            }
 
             waves[0] = steer_pd.angle_error_deg;
             waves[1] = steer_pd.output_cmd;
-            waves[2] = (float)vision_status.threshold;
+            waves[2] = (vision_status.ring_state != VISION_RING_NONE)
+                           ? vision_status.ring_yaw_deg
+                           : (float)vision_status.threshold;
             WifiLink_SendWaveDMA(waves, 3U, now_ms);
 
             if (WifiLink_PollCmd(&rx_cmd))

@@ -15,6 +15,8 @@
 #define ENCODER_2                   (QTIMER1_ENCODER2)
 #define ENCODER_2_A                 (QTIMER1_ENCODER2_CH1_C2)
 #define ENCODER_2_B                 (QTIMER1_ENCODER2_CH2_C24)
+#define ENCODER_COUNTS_PER_M        (439.0f)    /* 实测 1.00 m = 438(L)/440(R) 计数 */
+#define ENCODER_COUNTS_PER_CM       (4.39f)     /* 1 cm 对应编码器计数 */
 
 /* 驱动电机（17 kHz PWM + DIR 方向脚，注意 PWM 与 DIR 切勿接反） */
 #define MOTOR_PWM_FREQ              (17000)

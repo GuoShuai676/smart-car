@@ -19,6 +19,13 @@
 #define VISION_IPM_MAX_PTS          (80)        /* 等距重采样后的单侧最大点数 */
 #define VISION_IPM_ROAD_WIDTH_PX    (45.0f)     /* 逆透视俯视图赛道标准宽（45 cm = 45 px） */
 #define VISION_IPM_RESAMPLE_DIST    (3.0f)      /* 等距重采样间距（3.0 cm = 3.0 px） */
+#define VISION_IPM_OBSTACLE_WID_MAX (37.0f)     /* 路障判别最大赛道宽度阈值（cm，正常 45cm） */
+#define VISION_IPM_OBSTACLE_OFFSET  (13.0f)     /* 避障时贴安全直边的法向平移距离（cm） */
+
+#define VISION_RING_NONE            (0U)        /* 非环岛 */
+#define VISION_RING_APPROACH        (1U)        /* 1=发现环岛，沿外侧直边直行等内弧出现 */
+#define VISION_RING_ACTIVE          (2U)        /* 2=入环+环内+出环（切循内弧/外弧/出环锁） */
+#define VISION_RING_LEAVE           (3U)        /* 3=出环回主直道冷却防重入 */
 
 typedef struct
 {
@@ -52,7 +59,14 @@ typedef struct
     uint8  ipm_aim_valid;           /* 预瞄点有效标志 */
     int16  left_L_idx;              /* 左边线 L 拐点索引（重采样点集），-1 表示无 */
     int16  right_L_idx;             /* 右边线 L 拐点索引（重采样点集），-1 表示无 */
+    uint8  left_straight;           /* 左边线逆透视直道标志 */
+    uint8  right_straight;          /* 右边线逆透视直道标志 */
+    uint8  obstacle_side;           /* 路障侧别：0=无，1=左侧路障(向右避)，2=右侧路障(向左避) */
     uint8  cross_active;            /* 十字补线激活标志（0=正常，1=入十字截断外推，2=十字中段拉远端） */
+    uint8  ring_state;              /* 环岛状态机：0~3 */
+    int8   ring_dir;                /* 环岛方向：-1=左环，+1=右环，0=无 */
+    float  ring_dist_cm;            /* 当前环岛阶段累计里程（cm） */
+    float  ring_yaw_deg;            /* 环岛 Z 轴陀螺仪累计偏航角（度，左转为正） */
 } VisionStatus;
 
 extern uint8          vision_bin[IMG_H][IMG_W];     /* 二值化图：0=黑，1=白 */
@@ -80,6 +94,8 @@ extern VisionStatus   vision_status;                /* 整帧状态与中线偏�
 
 void  Vision_Init(void);
 void  Vision_SetVisMode(uint8 mode);
+void  Vision_AddOdomCm(float delta_cm);
+void  Vision_AddGyroYawDeg(float delta_deg);
 uint8 Vision_PointToIPM(float src_x, float src_y, float *dst_x, float *dst_y);
 uint8 Vision_GetIpmAimPoint(float origin_x, float origin_y, float lookahead_cm,
                             float *out_x, float *out_y);
