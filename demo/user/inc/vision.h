@@ -16,7 +16,9 @@
 #define VISION_VIS_GRAY             (1U)        /* 原灰度底图 + 画线 */
 #define VISION_VIS_IPM              (2U)        /* 边界点集逆透视俯视图（1 像素 = 1 cm） */
 #define VISION_MAX_PTS              (200)       /* 单侧 4 方向左右手迷宫爬线最大点数 */
+#define VISION_IPM_MAX_PTS          (80)        /* 等距重采样后的单侧最大点数 */
 #define VISION_IPM_ROAD_WIDTH_PX    (45.0f)     /* 逆透视俯视图赛道标准宽（45 cm = 45 px） */
+#define VISION_IPM_RESAMPLE_DIST    (3.0f)      /* 等距重采样间距（3.0 cm = 3.0 px） */
 
 typedef struct
 {
@@ -57,6 +59,16 @@ extern float          vision_left_ipm[VISION_MAX_PTS][2];  /* 逆透视左边线
 extern float          vision_right_ipm[VISION_MAX_PTS][2]; /* 逆透视右边线点集 [0]=X, [1]=Y (1px=1cm) */
 extern int16          vision_left_ipm_num;          /* 逆透视左边线点数 */
 extern int16          vision_right_ipm_num;         /* 逆透视右边线点数 */
+extern float          vision_left_res[VISION_IPM_MAX_PTS][2];  /* 滤波+等距重采样左边线 */
+extern float          vision_right_res[VISION_IPM_MAX_PTS][2]; /* 滤波+等距重采样右边线 */
+extern int16          vision_left_res_num;          /* 重采样左边线点数 */
+extern int16          vision_right_res_num;         /* 重采样右边线点数 */
+extern float          vision_mid_left[VISION_IPM_MAX_PTS][2];  /* 左边线法向平移 22.5cm 中线 */
+extern float          vision_mid_right[VISION_IPM_MAX_PTS][2]; /* 右边线法向平移 22.5cm 中线 */
+extern int16          vision_mid_left_num;          /* 左平移中线点数 */
+extern int16          vision_mid_right_num;         /* 右平移中线点数 */
+extern float          vision_mid_ipm[VISION_IPM_MAX_PTS][2];   /* 当前选用的逆透视中线 */
+extern int16          vision_mid_ipm_num;           /* 当前逆透视中线点数 */
 extern VisionRowInfo  vision_rows[IMG_H];           /* 逐行扫线结果 */
 extern VisionStatus   vision_status;                /* 整帧状态与中线偏差 */
 

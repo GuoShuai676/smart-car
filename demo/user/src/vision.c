@@ -18,6 +18,18 @@ float         vision_left_ipm[VISION_MAX_PTS][2];
 float         vision_right_ipm[VISION_MAX_PTS][2];
 int16         vision_left_ipm_num  = 0;
 int16         vision_right_ipm_num = 0;
+float         vision_left_res[VISION_IPM_MAX_PTS][2];
+float         vision_right_res[VISION_IPM_MAX_PTS][2];
+int16         vision_left_res_num  = 0;
+int16         vision_right_res_num = 0;
+float         vision_mid_left[VISION_IPM_MAX_PTS][2];
+float         vision_mid_right[VISION_IPM_MAX_PTS][2];
+int16         vision_mid_left_num  = 0;
+int16         vision_mid_right_num = 0;
+float         vision_mid_ipm[VISION_IPM_MAX_PTS][2];
+int16         vision_mid_ipm_num   = 0;
+static float  s_left_blur[VISION_MAX_PTS][2];
+static float  s_right_blur[VISION_MAX_PTS][2];
 VisionRowInfo vision_rows[IMG_H];
 VisionStatus  vision_status;
 
@@ -73,6 +85,178 @@ static void Vision_TransformEdgesIPM(void)
             vision_right_ipm[vision_right_ipm_num][1] = oy;
             vision_right_ipm_num++;
         }
+    }
+}
+
+static inline int16 ClampIndex(int16 idx, int16 lo, int16 hi)
+{
+    if (idx < lo) return lo;
+    if (idx > hi) return hi;
+    return idx;
+}
+
+/* 二维点集三角滤波（kernel 为奇数，纯单精度 float） */
+static void Vision_BlurPoints(const float pts_in[][2], float pts_out[][2], int16 num, int16 kernel)
+{
+    int16 half = (int16)(kernel / 2);
+    float inv_sum = 1.0f / (float)((half + 1) * (half + 1));
+    int16 i, j;
+
+    for (i = 0; i < num; i++)
+    {
+        float sx = 0.0f;
+        float sy = 0.0f;
+        for (j = (int16)(-half); j <= half; j++)
+        {
+            int16 idx = ClampIndex((int16)(i + j), 0, (int16)(num - 1));
+            int16 abs_j = (j < 0) ? (int16)(-j) : j;
+            float w = (float)(half + 1 - abs_j);
+            sx += pts_in[idx][0] * w;
+            sy += pts_in[idx][1] * w;
+        }
+        pts_out[i][0] = sx * inv_sum;
+        pts_out[i][1] = sy * inv_sum;
+    }
+}
+
+/* 二维点集等距重采样（点间距 dist 单位为像素=cm，纯单精度 float） */
+static int16 Vision_ResamplePoints(const float pts_in[][2], int16 num_in,
+                                   float pts_out[][2], int16 max_out, float dist)
+{
+    int16 len = 0;
+    int16 i;
+
+    if (num_in <= 0 || max_out <= 0)
+    {
+        return 0;
+    }
+
+    pts_out[0][0] = pts_in[0][0];
+    pts_out[0][1] = pts_in[0][1];
+    len = 1;
+
+    for (i = 0; i < (int16)(num_in - 1) && len < max_out; i++)
+    {
+        float x0 = pts_in[i][0];
+        float y0 = pts_in[i][1];
+        float x1 = pts_in[i + 1][0];
+        float y1 = pts_in[i + 1][1];
+
+        while (len < max_out)
+        {
+            float x   = pts_out[len - 1][0];
+            float y   = pts_out[len - 1][1];
+            float dx0 = x0 - x;
+            float dy0 = y0 - y;
+            float dx1 = x1 - x;
+            float dy1 = y1 - y;
+            float d0  = sqrtf(dx0 * dx0 + dy0 * dy0);
+            float d1  = sqrtf(dx1 * dx1 + dy1 * dy1);
+            float denom = d1 - d0;
+            float r0, r1;
+
+            if (fabsf(denom) < 1.0e-5f)
+            {
+                break;
+            }
+            r0 = (d1 - dist) / denom;
+            r1 = 1.0f - r0;
+            if (r0 < 0.0f || r1 < 0.0f)
+            {
+                break;
+            }
+
+            x0 = x0 * r0 + x1 * r1;
+            y0 = y0 * r0 + y1 * r1;
+            pts_out[len][0] = x0;
+            pts_out[len][1] = y0;
+            len++;
+        }
+    }
+
+    return len;
+}
+
+/* 单边法向平移半宽（22.5cm）生成逆透视中线：side_sign = +1.0f 为左边线向右移，-1.0f 为右边线向左移 */
+static int16 Vision_TrackSideMid(const float line[][2], int16 num,
+                                 float mid[][2], int16 max_out,
+                                 int16 approx_num, float half_w, float side_sign)
+{
+    int16 mnum = 0;
+    int16 i;
+
+    if (num < 2)
+    {
+        return 0;
+    }
+
+    for (i = 0; i < num && mnum < max_out; i++)
+    {
+        int16 i_next = ClampIndex((int16)(i + approx_num), 0, (int16)(num - 1));
+        int16 i_prev = ClampIndex((int16)(i - approx_num), 0, (int16)(num - 1));
+        float dx = line[i_next][0] - line[i_prev][0];
+        float dy = line[i_next][1] - line[i_prev][1];
+        float dn = sqrtf(dx * dx + dy * dy);
+        float mx, my;
+
+        if (dn < 1.0e-4f)
+        {
+            continue;
+        }
+        dx /= dn;
+        dy /= dn;
+
+        /* 边线自下而上（dy < 0）：左边线向右平移为 (-dy, +dx)，右边线向左平移为 (+dy, -dx) */
+        mx = line[i][0] - side_sign * dy * half_w;
+        my = line[i][1] + side_sign * dx * half_w;
+
+        if (mx < 0.0f || mx >= (float)IMG_W || my < 0.0f || my >= (float)IMG_H)
+        {
+            continue;
+        }
+        mid[mnum][0] = mx;
+        mid[mnum][1] = my;
+        mnum++;
+    }
+
+    return mnum;
+}
+
+/* 逆透视点集流水线：三角滤波 -> 等距重采样 -> 单边法向平移中线 -> 优先选较长侧（弯道自动跟外弧） */
+static void Vision_BuildIpmCenterline(void)
+{
+    float half_w = VISION_IPM_ROAD_WIDTH_PX * 0.5f;
+
+    Vision_BlurPoints(vision_left_ipm, s_left_blur, vision_left_ipm_num, 7);
+    Vision_BlurPoints(vision_right_ipm, s_right_blur, vision_right_ipm_num, 7);
+
+    vision_left_res_num = Vision_ResamplePoints(s_left_blur, vision_left_ipm_num,
+                                                vision_left_res, VISION_IPM_MAX_PTS,
+                                                VISION_IPM_RESAMPLE_DIST);
+    vision_right_res_num = Vision_ResamplePoints(s_right_blur, vision_right_ipm_num,
+                                                 vision_right_res, VISION_IPM_MAX_PTS,
+                                                 VISION_IPM_RESAMPLE_DIST);
+
+    vision_mid_left_num = Vision_TrackSideMid(vision_left_res, vision_left_res_num,
+                                              vision_mid_left, VISION_IPM_MAX_PTS,
+                                              3, half_w, 1.0f);
+    vision_mid_right_num = Vision_TrackSideMid(vision_right_res, vision_right_res_num,
+                                               vision_mid_right, VISION_IPM_MAX_PTS,
+                                               3, half_w, -1.0f);
+
+    if (vision_mid_left_num >= vision_mid_right_num && vision_mid_left_num > 0)
+    {
+        memcpy(vision_mid_ipm, vision_mid_left, (size_t)vision_mid_left_num * sizeof(vision_mid_ipm[0]));
+        vision_mid_ipm_num = vision_mid_left_num;
+    }
+    else if (vision_mid_right_num > 0)
+    {
+        memcpy(vision_mid_ipm, vision_mid_right, (size_t)vision_mid_right_num * sizeof(vision_mid_ipm[0]));
+        vision_mid_ipm_num = vision_mid_right_num;
+    }
+    else
+    {
+        vision_mid_ipm_num = 0;
     }
 }
 
@@ -804,25 +988,38 @@ static void Vision_RenderOverlay(const uint8 src_gray[IMG_H][IMG_W])
             if ((r & 3) == 0) vision_vis[r][94] = 55U;
         }
 
-        /* 叠画逆透视后的左右边线点集（左=255纯白，右=175浅灰） */
-        for (i = 0; i < vision_left_ipm_num; i++)
+        /* 叠画重采样后的左右边线点集（左=185，右=135） */
+        for (i = 0; i < vision_left_res_num; i++)
         {
-            int16 px = (int16)(vision_left_ipm[i][0] + 0.5f);
-            int16 py = (int16)(vision_left_ipm[i][1] + 0.5f);
+            int16 px = (int16)(vision_left_res[i][0] + 0.5f);
+            int16 py = (int16)(vision_left_res[i][1] + 0.5f);
             if (px >= 1 && px < (IMG_W - 1) && py >= 0 && py < IMG_H)
+            {
+                vision_vis[py][px]     = 185U;
+                vision_vis[py][px - 1] = 185U;
+            }
+        }
+        for (i = 0; i < vision_right_res_num; i++)
+        {
+            int16 px = (int16)(vision_right_res[i][0] + 0.5f);
+            int16 py = (int16)(vision_right_res[i][1] + 0.5f);
+            if (px >= 1 && px < (IMG_W - 1) && py >= 0 && py < IMG_H)
+            {
+                vision_vis[py][px]     = 135U;
+                vision_vis[py][px + 1] = 135U;
+            }
+        }
+
+        /* 叠画法向平移生成的逆透视中线（255 纯白 2x2 亮点，便于检验贴合度） */
+        for (i = 0; i < vision_mid_ipm_num; i++)
+        {
+            int16 px = (int16)(vision_mid_ipm[i][0] + 0.5f);
+            int16 py = (int16)(vision_mid_ipm[i][1] + 0.5f);
+            if (px >= 1 && px < (IMG_W - 1) && py >= 1 && py < (IMG_H - 1))
             {
                 vision_vis[py][px]     = 255U;
                 vision_vis[py][px - 1] = 255U;
-            }
-        }
-        for (i = 0; i < vision_right_ipm_num; i++)
-        {
-            int16 px = (int16)(vision_right_ipm[i][0] + 0.5f);
-            int16 py = (int16)(vision_right_ipm[i][1] + 0.5f);
-            if (px >= 1 && px < (IMG_W - 1) && py >= 0 && py < IMG_H)
-            {
-                vision_vis[py][px]     = 175U;
-                vision_vis[py][px + 1] = 175U;
+                vision_vis[py - 1][px] = 255U;
             }
         }
         return;
@@ -914,12 +1111,22 @@ void Vision_Init(void)
     memset(vision_right_pts, 0, sizeof(vision_right_pts));
     memset(vision_left_ipm, 0, sizeof(vision_left_ipm));
     memset(vision_right_ipm, 0, sizeof(vision_right_ipm));
+    memset(vision_left_res, 0, sizeof(vision_left_res));
+    memset(vision_right_res, 0, sizeof(vision_right_res));
+    memset(vision_mid_left, 0, sizeof(vision_mid_left));
+    memset(vision_mid_right, 0, sizeof(vision_mid_right));
+    memset(vision_mid_ipm, 0, sizeof(vision_mid_ipm));
     memset(vision_rows, 0, sizeof(vision_rows));
     memset(&vision_status, 0, sizeof(vision_status));
     vision_left_num        = 0;
     vision_right_num       = 0;
     vision_left_ipm_num    = 0;
     vision_right_ipm_num   = 0;
+    vision_left_res_num    = 0;
+    vision_right_res_num   = 0;
+    vision_mid_left_num    = 0;
+    vision_mid_right_num   = 0;
+    vision_mid_ipm_num     = 0;
     vision_status.offline  = VISION_OFFLINE_DEFAULT;
     vision_status.vis_mode = VISION_VIS_BINARY;
 }
@@ -947,6 +1154,7 @@ void Vision_Process(const uint8 src_gray[IMG_H][IMG_W])
     Vision_MazeTraceLeft();
     Vision_MazeTraceRight();
     Vision_TransformEdgesIPM();
+    Vision_BuildIpmCenterline();
     Vision_ProjectMazeToRows();
     Vision_TriangularFilter();
     Vision_CalcMidError();
