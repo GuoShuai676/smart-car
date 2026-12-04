@@ -64,8 +64,8 @@ static void Hardware_Init(void)
     pwm_init(MOTOR2_PWM, MOTOR_PWM_FREQ, 0);
     gpio_init(MOTOR2_DIR, GPO, MOTOR2_FORWARD_DIR_LEVEL, GPO_PUSH_PULL);
 
-    /* 5. 转向舵机（C30），初始输出 0（待后续填入标定中值） */
-    pwm_init(SERVO_MOTOR_PWM, SERVO_MOTOR_FREQ, 0);
+    /* 5. 转向舵机（C30），开机回实测中值 */
+    pwm_init(SERVO_MOTOR_PWM, SERVO_MOTOR_FREQ, SERVO_MOTOR_DUTY(SERVO_CENTER));
 
     /* 6. ESP32-S3-Zero 双向 SPI 接口（SPI1: D12~D15 + B17，与屏幕 SPI3 零冲突） */
     WifiLink_Init();

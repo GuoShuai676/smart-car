@@ -30,6 +30,9 @@
 /* 转向舵机（已修改至 C30：PWM4_MODULE2_CHA_C30） */
 #define SERVO_MOTOR_PWM             (PWM4_MODULE2_CHA_C30)
 #define SERVO_MOTOR_FREQ            (125)   /* 范围 50 ~ 300 Hz */
+#define SERVO_CENTER                (99.0f) /* 实测直行中值 */
+#define SERVO_L_MAX                 (111.5f)/* 实测左打极限（数值增大 = 左转） */
+#define SERVO_R_MAX                 (86.5f) /* 实测右打极限（数值减小 = 右转） */
 #define SERVO_MOTOR_DUTY(x)         ((uint32)((float)PWM_DUTY_MAX / (1000.0f / (float)SERVO_MOTOR_FREQ) * (0.5f + (float)(x) / 90.0f)))
 
 #if (SERVO_MOTOR_FREQ < 50 || SERVO_MOTOR_FREQ > 300)
