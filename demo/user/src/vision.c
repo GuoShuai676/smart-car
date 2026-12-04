@@ -260,6 +260,51 @@ static void Vision_BuildIpmCenterline(void)
     }
 }
 
+/* 在逆透视中线点集上按物理预瞄距离 lookahead_cm（1px=1cm）选取纯跟踪预瞄点 */
+uint8 Vision_GetIpmAimPoint(float origin_x, float origin_y, float lookahead_cm,
+                            float *out_x, float *out_y)
+{
+    int16 i;
+    int16 best_idx = -1;
+    float best_err = 1.0e9f;
+
+    if (vision_mid_ipm_num <= 0)
+    {
+        vision_status.ipm_aim_valid = 0U;
+        return 0U;
+    }
+
+    /* 优先找第一个距离原点 >= lookahead_cm 的中线点，保证沿赛道向前瞄准 */
+    for (i = 0; i < vision_mid_ipm_num; i++)
+    {
+        float dx = vision_mid_ipm[i][0] - origin_x;
+        float dy = vision_mid_ipm[i][1] - origin_y;
+        float dist = sqrtf(dx * dx + dy * dy);
+        if (dist >= lookahead_cm)
+        {
+            best_idx = i;
+            break;
+        }
+        if (fabsf(dist - lookahead_cm) < best_err)
+        {
+            best_err = fabsf(dist - lookahead_cm);
+            best_idx = i;
+        }
+    }
+
+    if (best_idx < 0)
+    {
+        best_idx = (int16)(vision_mid_ipm_num - 1);
+    }
+
+    *out_x = vision_mid_ipm[best_idx][0];
+    *out_y = vision_mid_ipm[best_idx][1];
+    vision_status.ipm_aim_x     = *out_x;
+    vision_status.ipm_aim_y     = *out_y;
+    vision_status.ipm_aim_valid = 1U;
+    return 1U;
+}
+
 static inline int16 ClampCol(int16 x)
 {
     if (x < 1) return 1;
@@ -1020,6 +1065,25 @@ static void Vision_RenderOverlay(const uint8 src_gray[IMG_H][IMG_W])
                 vision_vis[py][px]     = 255U;
                 vision_vis[py][px - 1] = 255U;
                 vision_vis[py - 1][px] = 255U;
+            }
+        }
+
+        /* 叠画当前纯跟踪预瞄点十字准星，便于在 VOFA+ 实时观察瞄点位置 */
+        if (vision_status.ipm_aim_valid)
+        {
+            int16 ax = (int16)(vision_status.ipm_aim_x + 0.5f);
+            int16 ay = (int16)(vision_status.ipm_aim_y + 0.5f);
+            int16 k;
+            for (k = -4; k <= 4; k++)
+            {
+                if (ax + k >= 0 && ax + k < IMG_W && ay >= 0 && ay < IMG_H)
+                {
+                    vision_vis[ay][ax + k] = 255U;
+                }
+                if (ax >= 0 && ax < IMG_W && ay + k >= 0 && ay + k < IMG_H)
+                {
+                    vision_vis[ay + k][ax] = 255U;
+                }
             }
         }
         return;

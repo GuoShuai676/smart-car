@@ -99,23 +99,16 @@ int main(void)
         /* 新一帧摄像头灰度图由 CSI DMA 采集完成并拷贝到 gray_image */
         if (Camera_FetchGrayImage())
         {
-            int16 aim_row;
+            float aim_x, aim_y;
             Vision_Process(gray_image);
 
-            /* 纯跟踪预瞄行自动限制在有效顶行以下，且跳过双边全丢行防止跳回默认中值 93 */
-            aim_row = steer_pd.lookahead_row;
-            if (aim_row < vision_status.offline) aim_row = vision_status.offline;
-            if (aim_row >= IMG_H) aim_row = (int16)(IMG_H - 1);
-            while (aim_row < (int16)(IMG_H - 2) &&
-                   vision_rows[aim_row].is_left_find == 'W' &&
-                   vision_rows[aim_row].is_right_find == 'W')
+            /* 逆透视纯跟踪：按物理预瞄距离 LOOK(cm) 在逆透视中线上选点，丢线则保持上一帧舵机 */
+            if (Vision_GetIpmAimPoint((float)IMG_W * 0.5f,
+                                      (float)IMG_H + STEER_ORIGIN_Y_OFFSET,
+                                      (float)steer_pd.lookahead_row,
+                                      &aim_x, &aim_y))
             {
-                aim_row++;
-            }
-            if (vision_rows[aim_row].is_left_find != 'W' ||
-                vision_rows[aim_row].is_right_find != 'W')
-            {
-                Steer_UpdatePurePursuit((float)vision_rows[aim_row].center, (float)aim_row);
+                Steer_UpdatePurePursuit(aim_x, aim_y);
             }
 
             /* 每 2 帧用 DMA 发 1 次二值化+中线叠加图与视觉/舵机波形给 ESP32（约 30 FPS） */

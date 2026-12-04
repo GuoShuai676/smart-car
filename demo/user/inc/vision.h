@@ -47,6 +47,9 @@ typedef struct
     int16  right_lost_cnt;          /* 右丢边行数 */
     int16  both_lost_cnt;           /* 双边丢边行数 */
     float  mid_error;               /* 中线偏差（右偏为正，左偏为负） */
+    float  ipm_aim_x;               /* 逆透视纯跟踪预瞄点 X（1px=1cm） */
+    float  ipm_aim_y;               /* 逆透视纯跟踪预瞄点 Y（1px=1cm） */
+    uint8  ipm_aim_valid;           /* 预瞄点有效标志 */
 } VisionStatus;
 
 extern uint8          vision_bin[IMG_H][IMG_W];     /* 二值化图：0=黑，1=白 */
@@ -75,6 +78,8 @@ extern VisionStatus   vision_status;                /* 整帧状态与中线偏�
 void  Vision_Init(void);
 void  Vision_SetVisMode(uint8 mode);
 uint8 Vision_PointToIPM(float src_x, float src_y, float *dst_x, float *dst_y);
+uint8 Vision_GetIpmAimPoint(float origin_x, float origin_y, float lookahead_cm,
+                            float *out_x, float *out_y);
 void  Vision_Process(const uint8 src_gray[IMG_H][IMG_W]);
 
 #endif /* SMART_CAR_VISION_H */
