@@ -399,6 +399,11 @@
               <FileType>1</FileType>
               <FilePath>..\user\src\wifi_link.c</FilePath>
             </File>
+            <File>
+              <FileName>vision.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\user\src\vision.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -418,6 +423,11 @@
               <FileName>wifi_link.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\user\inc\wifi_link.h</FilePath>
+            </File>
+            <File>
+              <FileName>vision.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\user\inc\vision.h</FilePath>
             </File>
             <File>
               <FileName>RT106X_config.h</FileName>

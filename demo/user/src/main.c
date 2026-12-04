@@ -1,5 +1,6 @@
 #include "main.h"
 #include "wifi_link.h"
+#include "vision.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -67,8 +68,9 @@ static void Hardware_Init(void)
     /* 5. 转向舵机（C30），开机回实测中值 */
     pwm_init(SERVO_MOTOR_PWM, SERVO_MOTOR_FREQ, SERVO_MOTOR_DUTY(SERVO_CENTER));
 
-    /* 6. ESP32-S3-Zero 双向 SPI 接口（SPI1: D12~D15 + B17，与屏幕 SPI3 零冲突） */
+    /* 6. ESP32-S3-Zero 双向 SPI 接口与基础视觉模块初始化 */
     WifiLink_Init();
+    Vision_Init();
 
     /* 7. 中断优先级与周期控制定时器（5 ms） */
     interrupt_set_priority(PIT_IRQn, 4);
@@ -95,23 +97,36 @@ int main(void)
         /* 新一帧摄像头灰度图由 CSI DMA 采集完成并拷贝到 gray_image */
         if (Camera_FetchGrayImage())
         {
-            /* 每 2 帧用 DMA 发 1 次灰度图 + 波形给 ESP32（约 30 FPS） */
+            Vision_Process(gray_image);
+
+            /* 每 2 帧用 DMA 发 1 次二值化+中线叠加图与视觉波形给 ESP32（约 30 FPS） */
             if ((camera_frame_seq & 1U) == 0U)
             {
-                waves[0] = (float)encoder_left;
-                waves[1] = (float)encoder_right;
-                waves[2] = (float)camera_frame_seq;
-                WifiLink_SendImageAndWaveDMA(gray_image[0], waves, 3U, now_ms);
+                waves[0] = (float)vision_status.threshold;
+                waves[1] = vision_status.mid_error;
+                waves[2] = (float)(vision_status.left_lost_cnt + vision_status.right_lost_cnt);
+                WifiLink_SendImageAndWaveDMA(vision_vis[0], waves, 3U, now_ms);
             }
 
             /* 每 4 帧刷新一次 TFT180 屏幕（约 15 FPS） */
             if ((camera_frame_seq & 3U) == 0U)
             {
-                tft180_displayimage03x(gray_image[0], 125, 80);
-                tft180_show_string(0, 88, "L:");
-                tft180_show_int(16, 88, encoder_left, 5);
-                tft180_show_string(64, 88, "R:");
-                tft180_show_int(80, 88, encoder_right, 5);
+                int16 r;
+                tft180_displayimage03x(vision_vis[0], 125, 80);
+                for (r = vision_status.offline; r < IMG_H; r++)
+                {
+                    uint16 dy = (uint16)((uint32)r * 80U / (uint32)IMG_H);
+                    uint16 lx = (uint16)((uint32)vision_rows[r].left_border  * 125U / (uint32)IMG_W);
+                    uint16 rx = (uint16)((uint32)vision_rows[r].right_border * 125U / (uint32)IMG_W);
+                    uint16 mx = (uint16)((uint32)vision_rows[r].center       * 125U / (uint32)IMG_W);
+                    tft180_draw_point(lx, dy, RGB565_RED);      /* 左边界：红 */
+                    tft180_draw_point(rx, dy, RGB565_GREEN);    /* 右边界：绿 */
+                    tft180_draw_point(mx, dy, RGB565_BLUE);     /* 中线：蓝 */
+                }
+                tft180_show_string(0, 88, "TH:");
+                tft180_show_uint(24, 88, vision_status.threshold, 3);
+                tft180_show_string(64, 88, "E:");
+                tft180_show_int(80, 88, (int32)vision_status.mid_error, 4);
                 tft180_show_string(0, 104, "F:");
                 tft180_show_uint(16, 104, camera_frame_seq, 6);
                 tft180_show_string(0, 120, ip_str);
@@ -124,9 +139,9 @@ int main(void)
             pit_control_flag = 0;
             now_ms += (CONTROL_PIT_PERIOD_US / 1000U);
 
-            waves[0] = (float)encoder_left;
-            waves[1] = (float)encoder_right;
-            waves[2] = (float)camera_frame_seq;
+            waves[0] = (float)vision_status.threshold;
+            waves[1] = vision_status.mid_error;
+            waves[2] = (float)(vision_status.left_lost_cnt + vision_status.right_lost_cnt);
             WifiLink_SendWaveDMA(waves, 3U, now_ms);
 
             if (WifiLink_PollCmd(&rx_cmd))
@@ -136,6 +151,20 @@ int main(void)
                     snprintf(ip_str, sizeof(ip_str), "%u.%u.%u.%u",
                              rx_cmd.extra[0], rx_cmd.extra[1],
                              rx_cmd.extra[2], rx_cmd.extra[3]);
+                }
+                else if (rx_cmd.cmd_type == WIFI_CMD_VIS_MODE)
+                {
+                    Vision_SetVisMode((rx_cmd.value >= 0.5f) ? VISION_VIS_GRAY : VISION_VIS_BINARY);
+                }
+                else if (rx_cmd.cmd_type == WIFI_CMD_SET_PARAM)
+                {
+                    if (rx_cmd.param_id == 1U)
+                    {
+                        float exp_val = rx_cmd.value;
+                        if (exp_val < 20.0f)  exp_val = 20.0f;
+                        if (exp_val > 600.0f) exp_val = 600.0f;
+                        mt9v03x_set_exposure_time((uint16)exp_val);
+                    }
                 }
             }
         }

@@ -1,0 +1,61 @@
+#ifndef SMART_CAR_VISION_H
+#define SMART_CAR_VISION_H
+
+#include "main.h"
+
+/* ============================================================================
+ * 基础二值化与找中线模块（参考 my_zf，适配 188x120，纯单精度 float）
+ * ============================================================================ */
+
+#define VISION_OFFLINE_DEFAULT      (20)        /* 顶边截止行（跳过顶部实验室背景） */
+#define VISION_SCAN_INTERVAL        (10)        /* 上一行边线 +-10 像素追逐区间 */
+#define VISION_THRE_STATIC_MIN      (80U)       /* 大津法阈值静态下限 */
+#define VISION_THRE_DETACH_MAX      (240U)      /* 大津法统计上限（抑制过曝极亮点） */
+
+#define VISION_VIS_BINARY           (0U)        /* 二值化底图 + 画线 */
+#define VISION_VIS_GRAY             (1U)        /* 原灰度底图 + 画线 */
+#define VISION_MAX_PTS              (200)       /* 单侧 4 方向左右手迷宫爬线最大点数 */
+
+typedef struct
+{
+    int16 left_border;              /* 左边界列号 [1 .. IMG_W-2] */
+    int16 right_border;             /* 右边界列号 [1 .. IMG_W-2] */
+    int16 center;                   /* 中线列号 */
+    int16 wide;                     /* 赛道宽度 */
+    uint8 is_left_find;             /* 'T'正常边 / 'W'丢边 / 'H'大跳变 */
+    uint8 is_right_find;            /* 'T'正常边 / 'W'丢边 / 'H'大跳变 */
+} VisionRowInfo;
+
+typedef struct
+{
+    uint8  threshold;               /* 当前帧大津法阈值 */
+    uint8  vis_mode;                /* 显示底图模式：0=二值化+线，1=原灰度+线 */
+    int16  offline;                 /* 有效顶行 */
+    int16  longest_col;             /* 最长白列所在列号 */
+    int16  longest_top_row;         /* 最长白列到达的最高行号（越小越长） */
+    int16  start_left_x;            /* 左边线起扫点 X（列） */
+    int16  start_left_y;            /* 左边线起扫点 Y（行） */
+    uint8  start_left_found;        /* 左起扫点有效标志 */
+    int16  start_right_x;           /* 右边线起扫点 X（列） */
+    int16  start_right_y;           /* 右边线起扫点 Y（行） */
+    uint8  start_right_found;       /* 右起扫点有效标志 */
+    int16  left_lost_cnt;           /* 左丢边行数 */
+    int16  right_lost_cnt;          /* 右丢边行数 */
+    int16  both_lost_cnt;           /* 双边丢边行数 */
+    float  mid_error;               /* 中线偏差（右偏为正，左偏为负） */
+} VisionStatus;
+
+extern uint8          vision_bin[IMG_H][IMG_W];     /* 二值化图：0=黑，1=白 */
+extern uint8          vision_vis[IMG_H][IMG_W];     /* 叠加边线/中线的可视化灰度图（发 VOFA+ / 屏幕） */
+extern float          vision_left_pts[VISION_MAX_PTS][2];  /* 左手迷宫爬线点集 [0]=x, [1]=y */
+extern float          vision_right_pts[VISION_MAX_PTS][2]; /* 右手迷宫爬线点集 [0]=x, [1]=y */
+extern int16          vision_left_num;              /* 左边线点集数量 */
+extern int16          vision_right_num;             /* 右边线点集数量 */
+extern VisionRowInfo  vision_rows[IMG_H];           /* 逐行扫线结果 */
+extern VisionStatus   vision_status;                /* 整帧状态与中线偏差 */
+
+void Vision_Init(void);
+void Vision_SetVisMode(uint8 mode);
+void Vision_Process(const uint8 src_gray[IMG_H][IMG_W]);
+
+#endif /* SMART_CAR_VISION_H */

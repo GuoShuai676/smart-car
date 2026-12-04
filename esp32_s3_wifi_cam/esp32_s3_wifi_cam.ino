@@ -65,6 +65,7 @@
 #define WIFI_CMD_SAVE_FLASH     2U
 #define WIFI_CMD_RUN_STATE      3U
 #define WIFI_CMD_ESP_INFO       4U
+#define WIFI_CMD_VIS_MODE       5U
 
 #define VOFA_IMG_FORMAT_GRAY8   24
 
@@ -339,7 +340,19 @@ static void poll_tcp_commands(void)
 
         unsigned int pid = 0;
         float val = 0.0f;
-        if (sscanf(p, "P %u %f", &pid, &val) == 2 ||
+        if (strncmp(p, "GRAY", 4) == 0 || strncmp(p, "gray", 4) == 0)
+        {
+            update_downlink_cmd(WIFI_CMD_VIS_MODE, 0U, 1.0f);
+        }
+        else if (strncmp(p, "BIN", 3) == 0 || strncmp(p, "bin", 3) == 0)
+        {
+            update_downlink_cmd(WIFI_CMD_VIS_MODE, 0U, 0.0f);
+        }
+        else if (sscanf(p, "EXP %f", &val) == 1 || sscanf(p, "exp %f", &val) == 1)
+        {
+            update_downlink_cmd(WIFI_CMD_SET_PARAM, 1U, val);
+        }
+        else if (sscanf(p, "P %u %f", &pid, &val) == 2 ||
             sscanf(p, "p %u %f", &pid, &val) == 2 ||
             sscanf(p, "P%u=%f", &pid, &val) == 2 ||
             sscanf(p, "p%u=%f", &pid, &val) == 2)

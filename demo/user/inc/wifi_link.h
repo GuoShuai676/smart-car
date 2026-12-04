@@ -55,6 +55,7 @@
 #define WIFI_CMD_SAVE_FLASH     (2U)                /* 保存参数到 Flash */
 #define WIFI_CMD_RUN_STATE      (3U)                /* 启停 / 急停控制 */
 #define WIFI_CMD_ESP_INFO       (4U)                /* ESP32 上报自身 IPv4（extra[0..3]） */
+#define WIFI_CMD_VIS_MODE       (5U)                /* 切换图像底图模式：GRAY(1) / BIN(0) */
 
 /* RT1064 -> ESP32 上行帧头（固定 64 字节，小端） */
 typedef struct __attribute__((packed))
