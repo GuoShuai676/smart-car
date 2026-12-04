@@ -15,6 +15,7 @@ static float Steer_Clamp(float val, float lo, float hi)
 void Steer_Init(void)
 {
     steer_pd.kp              = STEER_KP_DEFAULT;
+    steer_pd.kp2             = STEER_KP2_DEFAULT;
     steer_pd.kd              = STEER_KD_DEFAULT;
     steer_pd.last_error      = 0.0f;
     steer_pd.angle_error_deg = 0.0f;
@@ -35,6 +36,14 @@ void Steer_SetGains(float kp, float kd)
     if (kd >= 0.0f && kd <= 10.0f)
     {
         steer_pd.kd = kd;
+    }
+}
+
+void Steer_SetKp2(float kp2)
+{
+    if (kp2 >= 0.0f && kp2 <= 0.5f)
+    {
+        steer_pd.kp2 = kp2;
     }
 }
 
@@ -60,6 +69,7 @@ void Steer_SetEnable(uint8 enable)
 float Steer_Update(float angle_error_deg)
 {
     float diff;
+    float kp_eff;
     float pd_out;
     float cmd;
 
@@ -81,7 +91,8 @@ float Steer_Update(float angle_error_deg)
     diff = angle_error_deg - steer_pd.last_error;
     steer_pd.last_error = angle_error_deg;
 
-    pd_out = steer_pd.kp * angle_error_deg + steer_pd.kd * diff;
+    kp_eff = steer_pd.kp + steer_pd.kp2 * fabsf(angle_error_deg);
+    pd_out = kp_eff * angle_error_deg + steer_pd.kd * diff;
     cmd    = SERVO_CENTER - pd_out;
     cmd    = Steer_Clamp(cmd, SERVO_R_MAX, SERVO_L_MAX);
 

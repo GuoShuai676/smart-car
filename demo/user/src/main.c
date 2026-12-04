@@ -173,7 +173,22 @@ int main(void)
                 }
                 else if (rx_cmd.cmd_type == WIFI_CMD_VIS_MODE)
                 {
-                    Vision_SetVisMode((rx_cmd.value >= 0.5f) ? VISION_VIS_GRAY : VISION_VIS_BINARY);
+                    if (rx_cmd.value >= 1.5f)
+                    {
+                        Vision_SetVisMode(VISION_VIS_IPM);
+                    }
+                    else if (rx_cmd.value >= 0.5f)
+                    {
+                        Vision_SetVisMode(VISION_VIS_GRAY);
+                    }
+                    else
+                    {
+                        Vision_SetVisMode(VISION_VIS_BINARY);
+                    }
+                }
+                else if (rx_cmd.cmd_type == WIFI_CMD_RUN_STATE)
+                {
+                    Steer_SetEnable((rx_cmd.value >= 0.5f) ? 1U : 0U);
                 }
                 else if (rx_cmd.cmd_type == WIFI_CMD_RUN_STATE)
                 {
@@ -199,6 +214,10 @@ int main(void)
                     else if (rx_cmd.param_id == 12U)
                     {
                         Steer_SetLookaheadRow((int16)rx_cmd.value);
+                    }
+                    else if (rx_cmd.param_id == 13U)
+                    {
+                        Steer_SetKp2(rx_cmd.value);
                     }
                 }
             }

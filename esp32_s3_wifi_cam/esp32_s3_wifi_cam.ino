@@ -374,9 +374,17 @@ static void poll_tcp_commands(void)
         {
             update_downlink_cmd(WIFI_CMD_VIS_MODE, 0U, 0.0f);
         }
+        else if (strncmp(p, "IPM", 3) == 0 || strncmp(p, "ipm", 3) == 0)
+        {
+            update_downlink_cmd(WIFI_CMD_VIS_MODE, 0U, 2.0f);
+        }
         else if (sscanf(p, "EXP %f", &val) == 1 || sscanf(p, "exp %f", &val) == 1)
         {
             update_downlink_cmd(WIFI_CMD_SET_PARAM, 1U, val);
+        }
+        else if (sscanf(p, "KP2 %f", &val) == 1 || sscanf(p, "kp2 %f", &val) == 1)
+        {
+            update_downlink_cmd(WIFI_CMD_SET_PARAM, 13U, val);
         }
         else if (sscanf(p, "KP %f", &val) == 1 || sscanf(p, "kp %f", &val) == 1)
         {

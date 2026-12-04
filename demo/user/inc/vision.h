@@ -14,7 +14,9 @@
 
 #define VISION_VIS_BINARY           (0U)        /* 二值化底图 + 画线 */
 #define VISION_VIS_GRAY             (1U)        /* 原灰度底图 + 画线 */
+#define VISION_VIS_IPM              (2U)        /* 边界点集逆透视俯视图（1 像素 = 1 cm） */
 #define VISION_MAX_PTS              (200)       /* 单侧 4 方向左右手迷宫爬线最大点数 */
+#define VISION_IPM_ROAD_WIDTH_PX    (45.0f)     /* 逆透视俯视图赛道标准宽（45 cm = 45 px） */
 
 typedef struct
 {
@@ -51,11 +53,16 @@ extern float          vision_left_pts[VISION_MAX_PTS][2];  /* 左手迷宫爬线
 extern float          vision_right_pts[VISION_MAX_PTS][2]; /* 右手迷宫爬线点集 [0]=x, [1]=y */
 extern int16          vision_left_num;              /* 左边线点集数量 */
 extern int16          vision_right_num;             /* 右边线点集数量 */
+extern float          vision_left_ipm[VISION_MAX_PTS][2];  /* 逆透视左边线点集 [0]=X, [1]=Y (1px=1cm) */
+extern float          vision_right_ipm[VISION_MAX_PTS][2]; /* 逆透视右边线点集 [0]=X, [1]=Y (1px=1cm) */
+extern int16          vision_left_ipm_num;          /* 逆透视左边线点数 */
+extern int16          vision_right_ipm_num;         /* 逆透视右边线点数 */
 extern VisionRowInfo  vision_rows[IMG_H];           /* 逐行扫线结果 */
 extern VisionStatus   vision_status;                /* 整帧状态与中线偏差 */
 
-void Vision_Init(void);
-void Vision_SetVisMode(uint8 mode);
-void Vision_Process(const uint8 src_gray[IMG_H][IMG_W]);
+void  Vision_Init(void);
+void  Vision_SetVisMode(uint8 mode);
+uint8 Vision_PointToIPM(float src_x, float src_y, float *dst_x, float *dst_y);
+void  Vision_Process(const uint8 src_gray[IMG_H][IMG_W]);
 
 #endif /* SMART_CAR_VISION_H */
