@@ -1,0 +1,21 @@
+# Keil MDK build outputs & user files
+demo/mdk/Objects/
+demo/mdk/Listings/
+*.uvguix.*
+*.build_log.htm
+*.crf
+*.d
+*.o
+*.axf
+*.hex
+*.bin
+*.map
+*.lnp
+*.dep
+*.scvd
+*.log
+
+# VSCode / OS
+.vscode/
+.DS_Store
+Thumbs.db
