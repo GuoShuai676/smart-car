@@ -32,7 +32,8 @@
 /* ------------------------------ 基础配置 ------------------------------ */
 #define STA_SSID                "OnePlus 13T 57A4"  /* 你的 2.4GHz 手机热点名 */
 #define STA_PASS                "gs060724"  /* 请填入手机热点密码 */
-#define TCP_PORT                8080
+#define TCP_PORT                8080                /* VOFA+ 专用端口（图传+波形+调参） */
+#define TELEM_TCP_PORT          8081                /* 独立遥测端口（CSV 波形，不抢 VOFA+ 连接） */
 #define TCP_CHUNK_BYTES         1436U               /* 单个 TCP MSS，避免撑爆 5744B 发送缓冲导致错位 */
 #define TCP_IMG_MIN_PERIOD_MS   40U                 /* 图传上限 25 FPS */
 
@@ -99,6 +100,8 @@ typedef struct __attribute__((packed))
 /* ------------------------------ 全局状态 ------------------------------ */
 static WiFiServer        s_server(TCP_PORT);
 static WiFiClient        s_client;
+static WiFiServer        s_telem_server(TELEM_TCP_PORT);
+static WiFiClient        s_telem_client;
 static bool              s_pc_locked     = false;
 static uint32_t          s_last_img_ms   = 0;
 
@@ -262,6 +265,29 @@ static bool tcp_write_all(const uint8_t *buf, size_t len)
     return true;
 }
 
+static void send_telem_csv_tcp(const float *waves, uint8_t count)
+{
+    if (s_telem_server.hasClient())
+    {
+        if (s_telem_client) s_telem_client.stop();
+        s_telem_client = s_telem_server.available();
+        s_telem_client.setNoDelay(true);
+    }
+    if (!s_telem_client || !s_telem_client.connected() || count == 0) return;
+
+    char line[160];
+    int pos = snprintf(line, sizeof(line), "%lu", (unsigned long)millis());
+    for (uint8_t i = 0; i < count && pos < (int)sizeof(line) - 16; i++)
+    {
+        pos += snprintf(line + pos, sizeof(line) - (size_t)pos, ",%.3f", waves[i]);
+    }
+    if (pos < (int)sizeof(line) - 2)
+    {
+        line[pos++] = '\n';
+        s_telem_client.write((const uint8_t *)line, (size_t)pos);
+    }
+}
+
 static void send_vofa_wave_tcp(const float *waves, uint8_t count)
 {
     static const uint8_t tail[4] = {0x00, 0x00, 0x80, 0x7F};
@@ -351,6 +377,18 @@ static void poll_tcp_commands(void)
         else if (sscanf(p, "EXP %f", &val) == 1 || sscanf(p, "exp %f", &val) == 1)
         {
             update_downlink_cmd(WIFI_CMD_SET_PARAM, 1U, val);
+        }
+        else if (sscanf(p, "KP %f", &val) == 1 || sscanf(p, "kp %f", &val) == 1)
+        {
+            update_downlink_cmd(WIFI_CMD_SET_PARAM, 10U, val);
+        }
+        else if (sscanf(p, "KD %f", &val) == 1 || sscanf(p, "kd %f", &val) == 1)
+        {
+            update_downlink_cmd(WIFI_CMD_SET_PARAM, 11U, val);
+        }
+        else if (sscanf(p, "LOOK %f", &val) == 1 || sscanf(p, "look %f", &val) == 1)
+        {
+            update_downlink_cmd(WIFI_CMD_SET_PARAM, 12U, val);
         }
         else if (sscanf(p, "P %u %f", &pid, &val) == 2 ||
             sscanf(p, "p %u %f", &pid, &val) == 2 ||
@@ -450,6 +488,8 @@ void setup()
     esp_wifi_set_ps(WIFI_PS_NONE); /* 强制底层彻底关闭 WiFi 休眠 */
     s_server.begin();
     s_server.setNoDelay(true);
+    s_telem_server.begin();
+    s_telem_server.setNoDelay(true);
 
     /* 把 ESP32 的 IPv4 通过 MISO 下发给 RT1064 显示在屏幕上 */
     {
@@ -511,6 +551,12 @@ void loop()
         s_last_img_ms     = now_loop;
     }
     xSemaphoreGive(s_data_mtx);
+
+    /* 同步把波形以 CSV 行推到独立 8081 遥测口，不影响 VOFA+ 8080 */
+    if (send_wave)
+    {
+        send_telem_csv_tcp(wave_local, w_cnt);
+    }
 
     /* 双缓冲直发零拷贝，发送期间 SPI 可继续写另一槽 */
     if (send_img_idx >= 0 && s_pc_locked)

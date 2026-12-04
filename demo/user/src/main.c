@@ -1,6 +1,7 @@
 #include "main.h"
 #include "wifi_link.h"
 #include "vision.h"
+#include "control.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -68,9 +69,10 @@ static void Hardware_Init(void)
     /* 5. 转向舵机（C30），开机回实测中值 */
     pwm_init(SERVO_MOTOR_PWM, SERVO_MOTOR_FREQ, SERVO_MOTOR_DUTY(SERVO_CENTER));
 
-    /* 6. ESP32-S3-Zero 双向 SPI 接口与基础视觉模块初始化 */
+    /* 6. ESP32-S3-Zero 双向 SPI 接口、基础视觉与舵机 PD 初始化 */
     WifiLink_Init();
     Vision_Init();
+    Steer_Init();
 
     /* 7. 中断优先级与周期控制定时器（5 ms） */
     interrupt_set_priority(PIT_IRQn, 4);
@@ -97,14 +99,31 @@ int main(void)
         /* 新一帧摄像头灰度图由 CSI DMA 采集完成并拷贝到 gray_image */
         if (Camera_FetchGrayImage())
         {
+            int16 aim_row;
             Vision_Process(gray_image);
 
-            /* 每 2 帧用 DMA 发 1 次二值化+中线叠加图与视觉波形给 ESP32（约 30 FPS） */
+            /* 纯跟踪预瞄行自动限制在有效顶行以下，且跳过双边全丢行防止跳回默认中值 93 */
+            aim_row = steer_pd.lookahead_row;
+            if (aim_row < vision_status.offline) aim_row = vision_status.offline;
+            if (aim_row >= IMG_H) aim_row = (int16)(IMG_H - 1);
+            while (aim_row < (int16)(IMG_H - 2) &&
+                   vision_rows[aim_row].is_left_find == 'W' &&
+                   vision_rows[aim_row].is_right_find == 'W')
+            {
+                aim_row++;
+            }
+            if (vision_rows[aim_row].is_left_find != 'W' ||
+                vision_rows[aim_row].is_right_find != 'W')
+            {
+                Steer_UpdatePurePursuit((float)vision_rows[aim_row].center, (float)aim_row);
+            }
+
+            /* 每 2 帧用 DMA 发 1 次二值化+中线叠加图与视觉/舵机波形给 ESP32（约 30 FPS） */
             if ((camera_frame_seq & 1U) == 0U)
             {
-                waves[0] = (float)vision_status.threshold;
-                waves[1] = vision_status.mid_error;
-                waves[2] = (float)(vision_status.left_lost_cnt + vision_status.right_lost_cnt);
+                waves[0] = steer_pd.angle_error_deg;
+                waves[1] = steer_pd.output_cmd;
+                waves[2] = (float)vision_status.threshold;
                 WifiLink_SendImageAndWaveDMA(vision_vis[0], waves, 3U, now_ms);
             }
 
@@ -139,9 +158,9 @@ int main(void)
             pit_control_flag = 0;
             now_ms += (CONTROL_PIT_PERIOD_US / 1000U);
 
-            waves[0] = (float)vision_status.threshold;
-            waves[1] = vision_status.mid_error;
-            waves[2] = (float)(vision_status.left_lost_cnt + vision_status.right_lost_cnt);
+            waves[0] = steer_pd.angle_error_deg;
+            waves[1] = steer_pd.output_cmd;
+            waves[2] = (float)vision_status.threshold;
             WifiLink_SendWaveDMA(waves, 3U, now_ms);
 
             if (WifiLink_PollCmd(&rx_cmd))
@@ -156,6 +175,10 @@ int main(void)
                 {
                     Vision_SetVisMode((rx_cmd.value >= 0.5f) ? VISION_VIS_GRAY : VISION_VIS_BINARY);
                 }
+                else if (rx_cmd.cmd_type == WIFI_CMD_RUN_STATE)
+                {
+                    Steer_SetEnable((rx_cmd.value >= 0.5f) ? 1U : 0U);
+                }
                 else if (rx_cmd.cmd_type == WIFI_CMD_SET_PARAM)
                 {
                     if (rx_cmd.param_id == 1U)
@@ -164,6 +187,18 @@ int main(void)
                         if (exp_val < 20.0f)  exp_val = 20.0f;
                         if (exp_val > 600.0f) exp_val = 600.0f;
                         mt9v03x_set_exposure_time((uint16)exp_val);
+                    }
+                    else if (rx_cmd.param_id == 10U)
+                    {
+                        Steer_SetGains(rx_cmd.value, steer_pd.kd);
+                    }
+                    else if (rx_cmd.param_id == 11U)
+                    {
+                        Steer_SetGains(steer_pd.kp, rx_cmd.value);
+                    }
+                    else if (rx_cmd.param_id == 12U)
+                    {
+                        Steer_SetLookaheadRow((int16)rx_cmd.value);
                     }
                 }
             }
