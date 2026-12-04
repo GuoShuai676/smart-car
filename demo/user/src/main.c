@@ -1,5 +1,6 @@
 #include "main.h"
 #include "wifi_link.h"
+#include <stdio.h>
 #include <string.h>
 
 /* 灰度图像工作数组：放在高速 DTCM 并 64 字节对齐，与 CSI DMA 双缓冲隔离 */
@@ -23,6 +24,13 @@ static uint8 Camera_FetchGrayImage(void)
     interrupt_global_enable(primask);
 
     memcpy(gray_image, src, sizeof(gray_image));
+
+    /* 若拷贝期间 CSI 已切到下一帧，说明该帧可能撞上 DMA 覆写，直接丢弃不刷屏 */
+    if (mt9v03x_finish_flag || mt9v03x_image != src)
+    {
+        return 0;
+    }
+
     camera_frame_seq++;
     return 1;
 }
@@ -33,14 +41,18 @@ static uint8 Camera_FetchGrayImage(void)
 
 static void Hardware_Init(void)
 {
-    /* 1. 片内 Flash（后续用于无线调参掉电保存） */
+    /* 1. 片内 Flash 与 1.8 寸 TFT180 屏幕（SPI3: B0/B1/B2/B3/C18/C19） */
     flash_init();
+    tft180_init();
+    tft180_show_string(0, 0, "mt9v03x init...");
 
     /* 2. 总钻风摄像头 MT9V03X（188x120） */
     while (mt9v03x_init())
     {
+        tft180_show_string(0, 16, "mt9v03x reinit.");
         system_delay_ms(500);
     }
+    tft180_clear();
 
     /* 3. 左右正交编码器（C0/C1, C2/C24） */
     encoder_quad_init(ENCODER_1, ENCODER_1_A, ENCODER_1_B);
@@ -55,7 +67,7 @@ static void Hardware_Init(void)
     /* 5. 转向舵机（C30），初始输出 0（待后续填入标定中值） */
     pwm_init(SERVO_MOTOR_PWM, SERVO_MOTOR_FREQ, 0);
 
-    /* 6. ESP32-S3-Zero 双向 SPI 接口（D12~D15 + B17） */
+    /* 6. ESP32-S3-Zero 双向 SPI 接口（SPI1: D12~D15 + B17，与屏幕 SPI3 零冲突） */
     WifiLink_Init();
 
     /* 7. 中断优先级与周期控制定时器（5 ms） */
@@ -66,6 +78,11 @@ static void Hardware_Init(void)
 
 int main(void)
 {
+    uint32 now_ms = 0U;
+    float waves[3] = {0.0f, 0.0f, 0.0f};
+    WifiRxCmd rx_cmd;
+    char ip_str[16] = "IP:wait...";
+
     clock_init(SYSTEM_CLOCK_600M);
     debug_init();
     system_delay_ms(300);
@@ -78,14 +95,49 @@ int main(void)
         /* 新一帧摄像头灰度图由 CSI DMA 采集完成并拷贝到 gray_image */
         if (Camera_FetchGrayImage())
         {
-            /* TODO: 后续在此接入图像处理与 WiFi 图传 */
+            /* 每 2 帧用 DMA 发 1 次灰度图 + 波形给 ESP32（约 30 FPS） */
+            if ((camera_frame_seq & 1U) == 0U)
+            {
+                waves[0] = (float)encoder_left;
+                waves[1] = (float)encoder_right;
+                waves[2] = (float)camera_frame_seq;
+                WifiLink_SendImageAndWaveDMA(gray_image[0], waves, 3U, now_ms);
+            }
+
+            /* 每 4 帧刷新一次 TFT180 屏幕（约 15 FPS） */
+            if ((camera_frame_seq & 3U) == 0U)
+            {
+                tft180_displayimage03x(gray_image[0], 125, 80);
+                tft180_show_string(0, 88, "L:");
+                tft180_show_int(16, 88, encoder_left, 5);
+                tft180_show_string(64, 88, "R:");
+                tft180_show_int(80, 88, encoder_right, 5);
+                tft180_show_string(0, 104, "F:");
+                tft180_show_uint(16, 104, camera_frame_seq, 6);
+                tft180_show_string(0, 120, ip_str);
+            }
         }
 
         /* 周期控制节拍到达（5 ms） */
         if (pit_control_flag)
         {
             pit_control_flag = 0;
-            /* TODO: 后续在此接入速度闭环、舵机控制与无线调参应用 */
+            now_ms += (CONTROL_PIT_PERIOD_US / 1000U);
+
+            waves[0] = (float)encoder_left;
+            waves[1] = (float)encoder_right;
+            waves[2] = (float)camera_frame_seq;
+            WifiLink_SendWaveDMA(waves, 3U, now_ms);
+
+            if (WifiLink_PollCmd(&rx_cmd))
+            {
+                if (rx_cmd.cmd_type == WIFI_CMD_ESP_INFO)
+                {
+                    snprintf(ip_str, sizeof(ip_str), "%u.%u.%u.%u",
+                             rx_cmd.extra[0], rx_cmd.extra[1],
+                             rx_cmd.extra[2], rx_cmd.extra[3]);
+                }
+            }
         }
     }
 }

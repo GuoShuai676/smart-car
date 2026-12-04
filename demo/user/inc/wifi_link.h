@@ -54,6 +54,7 @@
 #define WIFI_CMD_SET_PARAM      (1U)                /* 修改单个参数（param_id + value） */
 #define WIFI_CMD_SAVE_FLASH     (2U)                /* 保存参数到 Flash */
 #define WIFI_CMD_RUN_STATE      (3U)                /* 启停 / 急停控制 */
+#define WIFI_CMD_ESP_INFO       (4U)                /* ESP32 上报自身 IPv4（extra[0..3]） */
 
 /* RT1064 -> ESP32 上行帧头（固定 64 字节，小端） */
 typedef struct __attribute__((packed))

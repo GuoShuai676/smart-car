@@ -4,14 +4,13 @@
 #include "fsl_lpspi_edma.h"
 #include <string.h>
 
-/* eDMA 句柄放在非缓存 DTCM 且 32 字节对齐（满足硬件 TCD 对齐要求） */
-AT_DTCM_SECTION_ALIGN(static lpspi_master_edma_handle_t s_lpspi_edma_handle, 32);
+/* eDMA0 无法访问 Cortex-M7 私有 DTCM(0x20000000)，句柄(含软件TCD)与收发缓冲必须放在 SDRAM_NonCache 区 */
+AT_SDRAM_NONCACHE_SECTION_ALIGN(static lpspi_master_edma_handle_t s_lpspi_edma_handle, 32);
 static edma_handle_t s_edma_rx_handle;
 static edma_handle_t s_edma_tx_handle;
 
-/* DMA 收发缓冲放在片内高速 DTCM（剩余 ~380 KB），免 Cache 刷新且 memcpy 仅 ~0.04 ms */
-AT_DTCM_SECTION_ALIGN(static uint8 s_tx_buf[WIFI_FRAME_MAX_BYTES], 32);
-AT_DTCM_SECTION_ALIGN(static uint8 s_rx_buf[WIFI_FRAME_MAX_BYTES], 32);
+AT_SDRAM_NONCACHE_SECTION_ALIGN(static uint8 s_tx_buf[WIFI_FRAME_MAX_BYTES], 32);
+AT_SDRAM_NONCACHE_SECTION_ALIGN(static uint8 s_rx_buf[WIFI_FRAME_MAX_BYTES], 32);
 
 static volatile uint8  s_dma_busy = 0U;
 static volatile uint8  s_rx_cmd_ready = 0U;
