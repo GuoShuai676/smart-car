@@ -50,6 +50,9 @@ typedef struct
     float  ipm_aim_x;               /* 逆透视纯跟踪预瞄点 X（1px=1cm） */
     float  ipm_aim_y;               /* 逆透视纯跟踪预瞄点 Y（1px=1cm） */
     uint8  ipm_aim_valid;           /* 预瞄点有效标志 */
+    int16  left_L_idx;              /* 左边线 L 拐点索引（重采样点集），-1 表示无 */
+    int16  right_L_idx;             /* 右边线 L 拐点索引（重采样点集），-1 表示无 */
+    uint8  cross_active;            /* 十字补线激活标志（0=正常，1=入十字截断外推，2=十字中段拉远端） */
 } VisionStatus;
 
 extern uint8          vision_bin[IMG_H][IMG_W];     /* 二值化图：0=黑，1=白 */

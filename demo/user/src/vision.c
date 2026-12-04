@@ -30,6 +30,10 @@ float         vision_mid_ipm[VISION_IPM_MAX_PTS][2];
 int16         vision_mid_ipm_num   = 0;
 static float  s_left_blur[VISION_MAX_PTS][2];
 static float  s_right_blur[VISION_MAX_PTS][2];
+static float  s_left_ang[VISION_IPM_MAX_PTS];
+static float  s_left_nms[VISION_IPM_MAX_PTS];
+static float  s_right_ang[VISION_IPM_MAX_PTS];
+static float  s_right_nms[VISION_IPM_MAX_PTS];
 VisionRowInfo vision_rows[IMG_H];
 VisionStatus  vision_status;
 
@@ -222,10 +226,248 @@ static int16 Vision_TrackSideMid(const float line[][2], int16 num,
     return mnum;
 }
 
-/* 逆透视点集流水线：三角滤波 -> 等距重采样 -> 单边法向平移中线 -> 优先选较长侧（弯道自动跟外弧） */
+/* 计算等距点集局部转角（弧度，纯单精度 float） */
+static void Vision_LocalAnglePoints(const float pts_in[][2], int16 num, float angle_out[], int16 dist)
+{
+    int16 i;
+    for (i = 0; i < num; i++)
+    {
+        int16 ip, in;
+        float dx1, dy1, dn1, dx2, dy2, dn2;
+        float c1, s1, c2, s2;
+
+        if (i <= 0 || i >= (int16)(num - 1))
+        {
+            angle_out[i] = 0.0f;
+            continue;
+        }
+        ip  = ClampIndex((int16)(i - dist), 0, (int16)(num - 1));
+        in  = ClampIndex((int16)(i + dist), 0, (int16)(num - 1));
+        dx1 = pts_in[i][0] - pts_in[ip][0];
+        dy1 = pts_in[i][1] - pts_in[ip][1];
+        dn1 = sqrtf(dx1 * dx1 + dy1 * dy1);
+        dx2 = pts_in[in][0] - pts_in[i][0];
+        dy2 = pts_in[in][1] - pts_in[i][1];
+        dn2 = sqrtf(dx2 * dx2 + dy2 * dy2);
+
+        if (dn1 < 1.0e-4f || dn2 < 1.0e-4f)
+        {
+            angle_out[i] = 0.0f;
+            continue;
+        }
+        c1 = dx1 / dn1;
+        s1 = dy1 / dn1;
+        c2 = dx2 / dn2;
+        s2 = dy2 / dn2;
+        angle_out[i] = atan2f(c1 * s2 - c2 * s1, c2 * c1 + s2 * s1);
+    }
+}
+
+/* 局部转角非极大值抑制（NMS） */
+static void Vision_NmsAngle(const float angle_in[], int16 num, float angle_out[], int16 kernel)
+{
+    int16 half = (int16)(kernel / 2);
+    int16 i, j;
+    for (i = 0; i < num; i++)
+    {
+        float v = angle_in[i];
+        float av = fabsf(v);
+        angle_out[i] = v;
+        for (j = (int16)(-half); j <= half; j++)
+        {
+            int16 idx = ClampIndex((int16)(i + j), 0, (int16)(num - 1));
+            if (fabsf(angle_in[idx]) > av)
+            {
+                angle_out[i] = 0.0f;
+                break;
+            }
+        }
+    }
+}
+
+/* 寻找向外拐出的 L 形直角拐点（左边线向左拐 outward_sign=-1.0f，右边线向右拐 outward_sign=+1.0f） */
+static int16 Vision_FindOutwardLCorner(const float pts[][2], int16 num,
+                                       float ang_raw[], float ang_nms[],
+                                       float outward_sign)
+{
+    int16 i;
+    if (num < 6)
+    {
+        return -1;
+    }
+
+    Vision_LocalAnglePoints(pts, num, ang_raw, 3);
+    Vision_NmsAngle(ang_raw, num, ang_nms, 7);
+
+    for (i = 2; i < (int16)(num - 2); i++)
+    {
+        float a = ang_nms[i];
+        float signed_a = a * outward_sign;
+        if (signed_a > 1.00f && signed_a < 2.25f)
+        {
+            int16 im1 = ClampIndex((int16)(i - 3), 0, (int16)(num - 1));
+            int16 ip1 = ClampIndex((int16)(i + 3), 0, (int16)(num - 1));
+            float conf = fabsf(a) - 0.5f * (fabsf(ang_raw[im1]) + fabsf(ang_raw[ip1]));
+            if (conf > 0.55f)
+            {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+/* 十字入弯前：沿截断后的直线段方向向前外推补线，防止中线拐进横向岔路 */
+static void Vision_ExtrapolateMidStraight(void)
+{
+    float sx, sy, dx, dy, dn;
+    int16 n = vision_mid_ipm_num;
+
+    if (n <= 0)
+    {
+        return;
+    }
+    sx = vision_mid_ipm[n - 1][0];
+    sy = vision_mid_ipm[n - 1][1];
+
+    if (n >= 3)
+    {
+        int16 base = (n > 6) ? (int16)(n - 6) : 0;
+        dx = sx - vision_mid_ipm[base][0];
+        dy = sy - vision_mid_ipm[base][1];
+        dn = sqrtf(dx * dx + dy * dy);
+        if (dn > 1.0f && dy < -0.5f * dn)
+        {
+            dx /= dn;
+            dy /= dn;
+        }
+        else
+        {
+            dx = 0.0f;
+            dy = -1.0f;
+        }
+    }
+    else
+    {
+        dx = 0.0f;
+        dy = -1.0f;
+    }
+
+    while (vision_mid_ipm_num < VISION_IPM_MAX_PTS)
+    {
+        sx += dx * VISION_IPM_RESAMPLE_DIST;
+        sy += dy * VISION_IPM_RESAMPLE_DIST;
+        if (sx < 1.0f || sx >= (float)(IMG_W - 1) || sy < 15.0f || sy >= (float)(IMG_H - 1))
+        {
+            break;
+        }
+        vision_mid_ipm[vision_mid_ipm_num][0] = sx;
+        vision_mid_ipm[vision_mid_ipm_num][1] = sy;
+        vision_mid_ipm_num++;
+    }
+}
+
+/* 十字中段/入十字：沿最长白列向上扫描远端出口赛道并映射到逆透视点集 */
+static int16 Vision_ScanCrossFarMid(float far_pts[][2], int16 max_out)
+{
+    int16 r;
+    int16 cnt = 0;
+    int16 col = ClampIndex(vision_status.longest_col, 1, (int16)(IMG_W - 2));
+    int16 top = vision_status.longest_top_row + 2;
+    if (top < VISION_OFFLINE_DEFAULT) top = VISION_OFFLINE_DEFAULT;
+
+    for (r = 68; r >= top && cnt < max_out; r -= 2)
+    {
+        int16 lx = -1, rx = -1, x;
+        if (vision_bin[r][col] == 0U) continue;
+
+        for (x = col; x >= 2; x--)
+        {
+            if (vision_bin[r][x] == 1U && vision_bin[r][x - 1] == 0U)
+            {
+                lx = x;
+                break;
+            }
+        }
+        for (x = col; x <= (int16)(IMG_W - 3); x++)
+        {
+            if (vision_bin[r][x] == 1U && vision_bin[r][x + 1] == 0U)
+            {
+                rx = x;
+                break;
+            }
+        }
+
+        if (lx > 0 && rx > lx && (rx - lx) >= 12 && (rx - lx) <= 130)
+        {
+            float ox, oy;
+            float mx = 0.5f * (float)(lx + rx);
+            if (Vision_PointToIPM(mx, (float)r, &ox, &oy))
+            {
+                far_pts[cnt][0] = ox;
+                far_pts[cnt][1] = oy;
+                cnt++;
+            }
+        }
+    }
+    return cnt;
+}
+
+/* 将入口截断中线与十字远端出口直线拉通补线；若远端不可见则退回直线外推 */
+static void Vision_ConnectCrossToFar(void)
+{
+    static float s_far_pts[VISION_IPM_MAX_PTS][2];
+    int16 far_num = Vision_ScanCrossFarMid(s_far_pts, VISION_IPM_MAX_PTS);
+    int16 i;
+
+    if (far_num <= 0)
+    {
+        Vision_ExtrapolateMidStraight();
+        return;
+    }
+
+    if (vision_mid_ipm_num > 0)
+    {
+        float x0 = vision_mid_ipm[vision_mid_ipm_num - 1][0];
+        float y0 = vision_mid_ipm[vision_mid_ipm_num - 1][1];
+        float x1 = s_far_pts[0][0];
+        float y1 = s_far_pts[0][1];
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        float dist = sqrtf(dx * dx + dy * dy);
+        int16 steps = (int16)(dist / VISION_IPM_RESAMPLE_DIST);
+
+        if (steps > 1)
+        {
+            float inv_steps = 1.0f / (float)steps;
+            for (i = 1; i < steps && vision_mid_ipm_num < VISION_IPM_MAX_PTS; i++)
+            {
+                float t = (float)i * inv_steps;
+                vision_mid_ipm[vision_mid_ipm_num][0] = x0 + dx * t;
+                vision_mid_ipm[vision_mid_ipm_num][1] = y0 + dy * t;
+                vision_mid_ipm_num++;
+            }
+        }
+    }
+
+    for (i = 0; i < far_num && vision_mid_ipm_num < VISION_IPM_MAX_PTS; i++)
+    {
+        vision_mid_ipm[vision_mid_ipm_num][0] = s_far_pts[i][0];
+        vision_mid_ipm[vision_mid_ipm_num][1] = s_far_pts[i][1];
+        vision_mid_ipm_num++;
+    }
+}
+
+/* 逆透视点集流水线：三角滤波 -> 等距重采样 -> L 拐点检测/十字截断补线 -> 单边法向平移中线 */
 static void Vision_BuildIpmCenterline(void)
 {
     float half_w = VISION_IPM_ROAD_WIDTH_PX * 0.5f;
+    int16 left_use_num;
+    int16 right_use_num;
+
+    vision_status.left_L_idx   = -1;
+    vision_status.right_L_idx  = -1;
+    vision_status.cross_active = 0U;
 
     Vision_BlurPoints(vision_left_ipm, s_left_blur, vision_left_ipm_num, 7);
     Vision_BlurPoints(vision_right_ipm, s_right_blur, vision_right_ipm_num, 7);
@@ -237,12 +479,36 @@ static void Vision_BuildIpmCenterline(void)
                                                  vision_right_res, VISION_IPM_MAX_PTS,
                                                  VISION_IPM_RESAMPLE_DIST);
 
-    vision_mid_left_num = Vision_TrackSideMid(vision_left_res, vision_left_res_num,
+    /* 检测向外拐出的 L 形直角拐点，提前 2 点截断，避开三角滤波在拐角处产生的微弯 */
+    vision_status.left_L_idx  = Vision_FindOutwardLCorner(vision_left_res, vision_left_res_num,
+                                                          s_left_ang, s_left_nms, -1.0f);
+    vision_status.right_L_idx = Vision_FindOutwardLCorner(vision_right_res, vision_right_res_num,
+                                                          s_right_ang, s_right_nms, 1.0f);
+
+    if (vision_status.left_L_idx >= 0)
+    {
+        left_use_num = (vision_status.left_L_idx >= 2) ? (int16)(vision_status.left_L_idx - 1) : 1;
+    }
+    else
+    {
+        left_use_num = vision_left_res_num;
+    }
+
+    if (vision_status.right_L_idx >= 0)
+    {
+        right_use_num = (vision_status.right_L_idx >= 2) ? (int16)(vision_status.right_L_idx - 1) : 1;
+    }
+    else
+    {
+        right_use_num = vision_right_res_num;
+    }
+
+    vision_mid_left_num = Vision_TrackSideMid(vision_left_res, left_use_num,
                                               vision_mid_left, VISION_IPM_MAX_PTS,
-                                              3, half_w, 1.0f);
-    vision_mid_right_num = Vision_TrackSideMid(vision_right_res, vision_right_res_num,
+                                              2, half_w, 1.0f);
+    vision_mid_right_num = Vision_TrackSideMid(vision_right_res, right_use_num,
                                                vision_mid_right, VISION_IPM_MAX_PTS,
-                                               3, half_w, -1.0f);
+                                               2, half_w, -1.0f);
 
     if (vision_mid_left_num >= vision_mid_right_num && vision_mid_left_num > 0)
     {
@@ -257,6 +523,19 @@ static void Vision_BuildIpmCenterline(void)
     else
     {
         vision_mid_ipm_num = 0;
+    }
+
+    /* 十字阶段 1：必须双侧同时检测到 L 拐点才触发十字拉通补线（避免单侧 L 拐点的圆环误触发抖动） */
+    if (vision_status.left_L_idx >= 0 && vision_status.right_L_idx >= 0)
+    {
+        vision_status.cross_active = 1U;
+        Vision_ConnectCrossToFar();
+    }
+    /* 十字阶段 2：车体进入十字正中、底边双侧全开丢线时，直接拉取上方远端出口中线 */
+    else if (vision_mid_ipm_num < 6 && vision_status.longest_top_row < 60)
+    {
+        vision_status.cross_active = 2U;
+        vision_mid_ipm_num = Vision_ScanCrossFarMid(vision_mid_ipm, VISION_IPM_MAX_PTS);
     }
 }
 
@@ -1068,6 +1347,46 @@ static void Vision_RenderOverlay(const uint8 src_gray[IMG_H][IMG_W])
             }
         }
 
+        /* 若检测到左右 L 形直角拐点，在拐点处画 5x5 空心亮框便于验证 */
+        if (vision_status.left_L_idx >= 0 && vision_status.left_L_idx < vision_left_res_num)
+        {
+            int16 lx = (int16)(vision_left_res[vision_status.left_L_idx][0] + 0.5f);
+            int16 ly = (int16)(vision_left_res[vision_status.left_L_idx][1] + 0.5f);
+            int16 k;
+            for (k = -2; k <= 2; k++)
+            {
+                if (lx + k >= 0 && lx + k < IMG_W)
+                {
+                    if (ly - 2 >= 0) vision_vis[ly - 2][lx + k] = 255U;
+                    if (ly + 2 < IMG_H) vision_vis[ly + 2][lx + k] = 255U;
+                }
+                if (ly + k >= 0 && ly + k < IMG_H)
+                {
+                    if (lx - 2 >= 0) vision_vis[ly + k][lx - 2] = 255U;
+                    if (lx + 2 < IMG_W) vision_vis[ly + k][lx + 2] = 255U;
+                }
+            }
+        }
+        if (vision_status.right_L_idx >= 0 && vision_status.right_L_idx < vision_right_res_num)
+        {
+            int16 rx = (int16)(vision_right_res[vision_status.right_L_idx][0] + 0.5f);
+            int16 ry = (int16)(vision_right_res[vision_status.right_L_idx][1] + 0.5f);
+            int16 k;
+            for (k = -2; k <= 2; k++)
+            {
+                if (rx + k >= 0 && rx + k < IMG_W)
+                {
+                    if (ry - 2 >= 0) vision_vis[ry - 2][rx + k] = 255U;
+                    if (ry + 2 < IMG_H) vision_vis[ry + 2][rx + k] = 255U;
+                }
+                if (ry + k >= 0 && ry + k < IMG_H)
+                {
+                    if (rx - 2 >= 0) vision_vis[ry + k][rx - 2] = 255U;
+                    if (rx + 2 < IMG_W) vision_vis[ry + k][rx + 2] = 255U;
+                }
+            }
+        }
+
         /* 叠画当前纯跟踪预瞄点十字准星，便于在 VOFA+ 实时观察瞄点位置 */
         if (vision_status.ipm_aim_valid)
         {
@@ -1191,8 +1510,10 @@ void Vision_Init(void)
     vision_mid_left_num    = 0;
     vision_mid_right_num   = 0;
     vision_mid_ipm_num     = 0;
-    vision_status.offline  = VISION_OFFLINE_DEFAULT;
-    vision_status.vis_mode = VISION_VIS_BINARY;
+    vision_status.offline     = VISION_OFFLINE_DEFAULT;
+    vision_status.vis_mode    = VISION_VIS_BINARY;
+    vision_status.left_L_idx  = -1;
+    vision_status.right_L_idx = -1;
 }
 
 void Vision_SetVisMode(uint8 mode)
