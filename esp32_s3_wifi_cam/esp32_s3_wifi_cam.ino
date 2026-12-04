@@ -18,13 +18,13 @@
  ******************************************************************************/
 
 #include <WiFi.h>
-#include <WiFiUdp.h>
 #include <string.h>
 #include <stdio.h>
 
 #include "driver/spi_slave.h"
 #include "driver/gpio.h"
 #include "esp_heap_caps.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -32,8 +32,9 @@
 /* ------------------------------ 基础配置 ------------------------------ */
 #define STA_SSID                "OnePlus 13T 57A4"  /* 你的 2.4GHz 手机热点名 */
 #define STA_PASS                "gs060724"  /* 请填入手机热点密码 */
-#define UDP_PORT                8080
-#define UDP_CHUNK_BYTES         1024U               /* 每片 1024B，降低手机热点 WiFi 丢包率 */
+#define TCP_PORT                8080
+#define TCP_CHUNK_BYTES         1436U               /* 单个 TCP MSS，避免撑爆 5744B 发送缓冲导致错位 */
+#define TCP_IMG_MIN_PERIOD_MS   40U                 /* 图传上限 25 FPS */
 
 #define PIN_SCK                 9
 #define PIN_CS                  10
@@ -95,10 +96,10 @@ typedef struct __attribute__((packed))
 } WifiRxCmd;
 
 /* ------------------------------ 全局状态 ------------------------------ */
-static WiFiUDP           s_udp;
-static IPAddress         s_pc_ip(192, 168, 4, 255);
-static uint16_t          s_pc_port   = UDP_PORT;
-static bool              s_pc_locked = false;
+static WiFiServer        s_server(TCP_PORT);
+static WiFiClient        s_client;
+static bool              s_pc_locked     = false;
+static uint32_t          s_last_img_ms   = 0;
 
 static uint8_t          *s_spi_rx_buf = NULL;
 static uint8_t          *s_spi_tx_buf = NULL;
@@ -111,7 +112,9 @@ static float             s_wave_buf[WIFI_WAVE_MAX_CH];
 static uint8_t           s_wave_count   = 0;
 
 static bool              s_img_pending  = false;
-static uint8_t           s_img_buf[WIFI_IMG_BYTES];
+static uint8_t           s_img_buf[2][WIFI_IMG_BYTES];  /* 图像双缓冲：SPI 写一槽、UDP 发另一槽 */
+static int8_t            s_img_ready_idx   = -1;
+static int8_t            s_img_sending_idx = -1;
 static uint16_t          s_img_w        = WIFI_IMG_W;
 static uint16_t          s_img_h        = WIFI_IMG_H;
 
@@ -213,17 +216,52 @@ static void spi_slave_task(void *arg)
             hdr.img_h == WIFI_IMG_H &&
             rx_bytes >= WIFI_FRAME_MAX_BYTES)
         {
-            s_img_w = hdr.img_w;
-            s_img_h = hdr.img_h;
-            memcpy(s_img_buf, s_spi_rx_buf + WIFI_HEADER_BYTES, WIFI_IMG_BYTES);
-            s_img_pending = true;
+            /* 选择当前未被 UDP 发送占用的缓冲槽写入（双缓冲零阻塞） */
+            int8_t wr_idx = (s_img_sending_idx == 0) ? 1 : 0;
+            xSemaphoreGive(s_data_mtx);
+
+            memcpy(s_img_buf[wr_idx], s_spi_rx_buf + WIFI_HEADER_BYTES, WIFI_IMG_BYTES);
+
+            xSemaphoreTake(s_data_mtx, portMAX_DELAY);
+            s_img_w         = hdr.img_w;
+            s_img_h         = hdr.img_h;
+            s_img_ready_idx = wr_idx;
+            s_img_pending   = true;
         }
         xSemaphoreGive(s_data_mtx);
     }
 }
 
-/* ------------------------------ UDP -> VOFA+ JustFloat ------------------------------ */
-static void send_vofa_wave_udp(const float *waves, uint8_t count)
+/* ------------------------------ TCP -> VOFA+ 直连 JustFloat（1436B 分块，零错位零闪屏） ------------------------------ */
+static bool tcp_write_all(const uint8_t *buf, size_t len)
+{
+    size_t sent = 0;
+    uint32_t t0 = millis();
+    while (sent < len)
+    {
+        if (!s_client || !s_client.connected()) return false;
+        size_t chunk = len - sent;
+        if (chunk > TCP_CHUNK_BYTES) chunk = TCP_CHUNK_BYTES;
+        size_t n = s_client.write(buf + sent, chunk);
+        if (n > 0)
+        {
+            sent += n;
+            t0 = millis();
+        }
+        else
+        {
+            if (millis() - t0 > 500U)
+            {
+                s_client.stop();
+                return false;
+            }
+            delay(1);
+        }
+    }
+    return true;
+}
+
+static void send_vofa_wave_tcp(const float *waves, uint8_t count)
 {
     static const uint8_t tail[4] = {0x00, 0x00, 0x80, 0x7F};
     uint8_t pkt[WIFI_WAVE_MAX_CH * 4U + 4U];
@@ -232,13 +270,13 @@ static void send_vofa_wave_udp(const float *waves, uint8_t count)
     memcpy(pkt, waves, data_len);
     memcpy(pkt + data_len, tail, 4U);
 
-    s_udp.beginPacket(s_pc_ip, s_pc_port);
-    s_udp.write(pkt, data_len + 4U);
-    s_udp.endPacket();
-    s_stat_wave_sent++;
+    if (tcp_write_all(pkt, data_len + 4U))
+    {
+        s_stat_wave_sent++;
+    }
 }
 
-static void send_vofa_image_udp(const uint8_t *img, uint16_t w, uint16_t h)
+static void send_vofa_image_tcp(const uint8_t *img, uint16_t w, uint16_t h)
 {
     uint32_t img_size = (uint32_t)w * (uint32_t)h;
     int32_t pre_frame[7] = {
@@ -251,29 +289,11 @@ static void send_vofa_image_udp(const uint8_t *img, uint16_t w, uint16_t h)
         (int32_t)0x7F800000U
     };
 
-    /* 1. 前导帧(28B) + 开头像素合并发在首包，防止前导帧单独乱序 */
-    uint32_t first_chunk = UDP_CHUNK_BYTES - sizeof(pre_frame);
-    if (first_chunk > img_size) first_chunk = img_size;
-
-    s_udp.beginPacket(s_pc_ip, s_pc_port);
-    s_udp.write((const uint8_t *)pre_frame, sizeof(pre_frame));
-    s_udp.write(img, first_chunk);
-    s_udp.endPacket();
-    delayMicroseconds(350);
-
-    /* 2. 剩余像素按 1024B 分片限速发送，避免打爆 WiFi 发送队列丢包 */
-    uint32_t offset = first_chunk;
-    while (offset < img_size)
+    if (tcp_write_all((const uint8_t *)pre_frame, sizeof(pre_frame)) &&
+        tcp_write_all(img, img_size))
     {
-        uint32_t chunk = img_size - offset;
-        if (chunk > UDP_CHUNK_BYTES) chunk = UDP_CHUNK_BYTES;
-        s_udp.beginPacket(s_pc_ip, s_pc_port);
-        s_udp.write(img + offset, chunk);
-        s_udp.endPacket();
-        offset += chunk;
-        delayMicroseconds(350);
+        s_stat_img_sent++;
     }
-    s_stat_img_sent++;
 }
 
 /* ------------------------------ VOFA+ 无线调参接收 ------------------------------ */
@@ -295,43 +315,49 @@ static void update_downlink_cmd(uint8_t cmd_type, uint16_t param_id, float value
     xSemaphoreGive(s_cmd_mtx);
 }
 
-static void poll_udp_commands(void)
+static void poll_tcp_commands(void)
 {
-    int pkt_len = s_udp.parsePacket();
-    if (pkt_len <= 0) return;
-
-    s_pc_ip     = s_udp.remoteIP();
-    s_pc_port   = s_udp.remotePort();
-    s_pc_locked = true;
-
-    char buf[128];
-    int n = s_udp.read(buf, sizeof(buf) - 1);
-    if (n <= 0) return;
-    buf[n] = '\0';
-
-    char *p = buf;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-
-    unsigned int pid = 0;
-    float val = 0.0f;
-    if (sscanf(p, "P %u %f", &pid, &val) == 2 ||
-        sscanf(p, "p %u %f", &pid, &val) == 2 ||
-        sscanf(p, "P%u=%f", &pid, &val) == 2 ||
-        sscanf(p, "p%u=%f", &pid, &val) == 2)
+    if (s_server.hasClient())
     {
-        update_downlink_cmd(WIFI_CMD_SET_PARAM, (uint16_t)pid, val);
+        if (s_client) s_client.stop();
+        s_client = s_server.available();
+        s_client.setNoDelay(true);
     }
-    else if (strncmp(p, "SAVE", 4) == 0 || strncmp(p, "save", 4) == 0)
+
+    s_pc_locked = (s_client && s_client.connected());
+    if (!s_pc_locked) return;
+
+    while (s_client.available() > 0)
     {
-        update_downlink_cmd(WIFI_CMD_SAVE_FLASH, 0U, 0.0f);
-    }
-    else if (strncmp(p, "STOP", 4) == 0 || strncmp(p, "stop", 4) == 0)
-    {
-        update_downlink_cmd(WIFI_CMD_RUN_STATE, 0U, 0.0f);
-    }
-    else if (sscanf(p, "RUN %u", &pid) == 1 || sscanf(p, "run %u", &pid) == 1)
-    {
-        update_downlink_cmd(WIFI_CMD_RUN_STATE, 0U, (pid != 0U) ? 1.0f : 0.0f);
+        char buf[128];
+        size_t n = s_client.readBytesUntil('\n', buf, sizeof(buf) - 1);
+        if (n == 0) break;
+        buf[n] = '\0';
+
+        char *p = buf;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+
+        unsigned int pid = 0;
+        float val = 0.0f;
+        if (sscanf(p, "P %u %f", &pid, &val) == 2 ||
+            sscanf(p, "p %u %f", &pid, &val) == 2 ||
+            sscanf(p, "P%u=%f", &pid, &val) == 2 ||
+            sscanf(p, "p%u=%f", &pid, &val) == 2)
+        {
+            update_downlink_cmd(WIFI_CMD_SET_PARAM, (uint16_t)pid, val);
+        }
+        else if (strncmp(p, "SAVE", 4) == 0 || strncmp(p, "save", 4) == 0)
+        {
+            update_downlink_cmd(WIFI_CMD_SAVE_FLASH, 0U, 0.0f);
+        }
+        else if (strncmp(p, "STOP", 4) == 0 || strncmp(p, "stop", 4) == 0)
+        {
+            update_downlink_cmd(WIFI_CMD_RUN_STATE, 0U, 0.0f);
+        }
+        else if (sscanf(p, "RUN %u", &pid) == 1 || sscanf(p, "run %u", &pid) == 1)
+        {
+            update_downlink_cmd(WIFI_CMD_RUN_STATE, 0U, (pid != 0U) ? 1.0f : 0.0f);
+        }
     }
 }
 
@@ -407,8 +433,10 @@ void setup()
     }
     Serial.println();
 
-    s_pc_ip = WiFi.broadcastIP();
-    s_udp.begin(UDP_PORT);
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE); /* 强制底层彻底关闭 WiFi 休眠 */
+    s_server.begin();
+    s_server.setNoDelay(true);
 
     /* 把 ESP32 的 IPv4 通过 MISO 下发给 RT1064 显示在屏幕上 */
     {
@@ -430,8 +458,8 @@ void setup()
         xSemaphoreGive(s_cmd_mtx);
     }
 
-    Serial.printf("WiFi connected! ESP IP=%s UDP=%u\n",
-                  WiFi.localIP().toString().c_str(), UDP_PORT);
+    Serial.printf("WiFi connected! ESP IP=%s TCP=%u\n",
+                  WiFi.localIP().toString().c_str(), TCP_PORT);
     set_led(32, 24, 0); /* 黄灯：热点已连上，等待 SPI */
 
     xTaskCreatePinnedToCore(spi_slave_task, "spi_rx", 4096, NULL, 5, NULL, 1);
@@ -442,15 +470,15 @@ void loop()
     static uint32_t last_stat_ms = 0;
     static uint32_t prev_ok      = 0;
     static uint32_t prev_bad     = 0;
-    static uint8_t  img_local[WIFI_IMG_BYTES];
     static float    wave_local[WIFI_WAVE_MAX_CH];
 
-    poll_udp_commands();
+    poll_tcp_commands();
 
     bool send_wave = false;
-    bool send_img  = false;
+    int8_t send_img_idx = -1;
     uint8_t w_cnt  = 0;
     uint16_t iw = WIFI_IMG_W, ih = WIFI_IMG_H;
+    uint32_t now_loop = millis();
 
     xSemaphoreTake(s_data_mtx, portMAX_DELAY);
     if (s_wave_pending)
@@ -460,18 +488,38 @@ void loop()
         s_wave_pending = false;
         send_wave = true;
     }
-    if (s_img_pending)
+    if (s_img_pending && s_img_ready_idx >= 0 && (now_loop - s_last_img_ms >= TCP_IMG_MIN_PERIOD_MS))
     {
         iw = s_img_w;
         ih = s_img_h;
-        memcpy(img_local, s_img_buf, WIFI_IMG_BYTES);
-        s_img_pending = false;
-        send_img = true;
+        send_img_idx      = s_img_ready_idx;
+        s_img_sending_idx = send_img_idx;
+        s_img_pending     = false;
+        s_last_img_ms     = now_loop;
     }
     xSemaphoreGive(s_data_mtx);
 
-    if (send_wave) send_vofa_wave_udp(wave_local, w_cnt);
-    if (send_img)  send_vofa_image_udp(img_local, iw, ih);
+    /* 双缓冲直发零拷贝，发送期间 SPI 可继续写另一槽 */
+    if (send_img_idx >= 0 && s_pc_locked)
+    {
+        send_vofa_image_tcp(s_img_buf[send_img_idx], iw, ih);
+        xSemaphoreTake(s_data_mtx, portMAX_DELAY);
+        s_img_sending_idx = -1;
+        xSemaphoreGive(s_data_mtx);
+    }
+    else
+    {
+        if (send_img_idx >= 0)
+        {
+            xSemaphoreTake(s_data_mtx, portMAX_DELAY);
+            s_img_sending_idx = -1;
+            xSemaphoreGive(s_data_mtx);
+        }
+        if (send_wave && s_pc_locked)
+        {
+            send_vofa_wave_tcp(wave_local, w_cnt);
+        }
+    }
 
     uint32_t now = millis();
     if (now - last_stat_ms >= 1000U)
@@ -496,16 +544,15 @@ void loop()
         prev_ok  = ok_now;
         prev_bad = bad_now;
 
-        Serial.printf("SPI ok=%lu bad=%lu | UDP wave=%lu img=%lu | PC=%s:%u\n",
+        Serial.printf("SPI ok=%lu bad=%lu | TCP wave=%lu img=%lu | %s\n",
                       (unsigned long)ok_now,
                       (unsigned long)bad_now,
                       (unsigned long)s_stat_wave_sent,
                       (unsigned long)s_stat_img_sent,
-                      s_pc_ip.toString().c_str(),
-                      s_pc_port);
+                      s_pc_locked ? "VOFA connected" : "wait VOFA");
     }
 
-    if (!send_wave && !send_img)
+    if (!send_wave && send_img_idx < 0)
     {
         delay(1);
     }
