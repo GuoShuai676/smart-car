@@ -65,6 +65,7 @@ typedef struct
     uint8  cross_active;            /* 十字补线激活标志（0=正常，1=入十字截断外推，2=十字中段拉远端） */
     uint8  ring_state;              /* 环岛状态机：0~3 */
     int8   ring_dir;                /* 环岛方向：-1=左环，+1=右环，0=无 */
+    uint8  ring_enter_src;          /* 状态1->2触发源：0=无，1=底边开口连续确认，2=内弧连续确认 */
     float  ring_dist_cm;            /* 当前环岛阶段累计里程（cm） */
     float  ring_yaw_deg;            /* 环岛 Z 轴陀螺仪累计偏航角（度，左转为正） */
 } VisionStatus;

@@ -101,7 +101,7 @@ static void Hardware_Init(void)
 int main(void)
 {
     uint32 now_ms = 0U;
-    float waves[3] = {0.0f, 0.0f, 0.0f};
+    float waves[10] = {0.0f};
     WifiRxCmd rx_cmd;
     char ip_str[16] = "IP:wait...";
 
@@ -129,13 +129,20 @@ int main(void)
                 Steer_UpdatePurePursuit(aim_x, aim_y);
             }
 
-            /* 每 2 帧用 DMA 发 1 次二值化+中线叠加图与视觉/舵机波形给 ESP32（约 30 FPS） */
+            /* 每 2 帧用 DMA 发 1 次二值化+中线叠加图与 10 路环岛诊断波形给 ESP32（约 30 FPS） */
             if ((camera_frame_seq & 1U) == 0U)
             {
                 waves[0] = steer_pd.angle_error_deg;
                 waves[1] = steer_pd.output_cmd;
-                waves[2] = (float)vision_status.threshold;
-                WifiLink_SendImageAndWaveDMA(vision_vis[0], waves, 3U, now_ms);
+                waves[2] = (float)vision_status.ring_state;
+                waves[3] = vision_status.ring_dist_cm;
+                waves[4] = vision_status.ring_yaw_deg;
+                waves[5] = (float)vision_status.left_L_idx;
+                waves[6] = (float)vision_status.right_L_idx;
+                waves[7] = (float)(vision_status.left_straight * 10U + vision_status.right_straight);
+                waves[8] = (float)vision_left_res_num;
+                waves[9] = (float)vision_right_res_num;
+                WifiLink_SendImageAndWaveDMA(vision_vis[0], waves, 10U, now_ms);
             }
 
             /* 每 4 帧刷新一次 TFT180 屏幕（约 15 FPS） */
@@ -182,10 +189,15 @@ int main(void)
 
             waves[0] = steer_pd.angle_error_deg;
             waves[1] = steer_pd.output_cmd;
-            waves[2] = (vision_status.ring_state != VISION_RING_NONE)
-                           ? vision_status.ring_yaw_deg
-                           : (float)vision_status.threshold;
-            WifiLink_SendWaveDMA(waves, 3U, now_ms);
+            waves[2] = (float)vision_status.ring_state;
+            waves[3] = vision_status.ring_dist_cm;
+            waves[4] = vision_status.ring_yaw_deg;
+            waves[5] = (float)vision_status.left_L_idx;
+            waves[6] = (float)vision_status.right_L_idx;
+            waves[7] = (float)(vision_status.left_straight * 10U + vision_status.right_straight);
+            waves[8] = (float)vision_left_res_num;
+            waves[9] = (float)vision_right_res_num;
+            WifiLink_SendWaveDMA(waves, 10U, now_ms);
 
             if (WifiLink_PollCmd(&rx_cmd))
             {
