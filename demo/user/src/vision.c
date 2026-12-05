@@ -775,7 +775,7 @@ static uint8 Vision_UpdateRingStateMachine(void)
         if (vision_status.obstacle_side == 0U)
         {
             if (vision_status.right_straight &&
-                (vision_status.right_L_idx < 0 || vision_status.right_L_idx > 26) &&
+                (vision_status.right_L_idx < 0 || vision_status.right_L_idx > 36) &&
                 vision_status.left_L_idx >= 0 && vision_status.left_L_idx <= 20)
             {
                 vision_status.ring_state     = VISION_RING_APPROACH;
@@ -790,7 +790,7 @@ static uint8 Vision_UpdateRingStateMachine(void)
                 s_ring_back_cm               = 0.0f;
             }
             else if (vision_status.left_straight &&
-                     (vision_status.left_L_idx < 0 || vision_status.left_L_idx > 26) &&
+                     (vision_status.left_L_idx < 0 || vision_status.left_L_idx > 36) &&
                      vision_status.right_L_idx >= 0 && vision_status.right_L_idx <= 20)
             {
                 vision_status.ring_state     = VISION_RING_APPROACH;
@@ -838,8 +838,15 @@ static uint8 Vision_UpdateRingStateMachine(void)
 
         if (s_ring_use_inner == 0U)
         {
-            /* 阶段 1A：等待第 1 缺口（出环口）出现并清零里程，不在此处打舵 */
-            if (bottom_open) s_ring_open_cnt++; else s_ring_open_cnt = 0U;
+            /* 状态1A双侧同时检出L拐点 -> 确认为斜十字，立刻退环交还十字补线 */
+            if (vision_status.left_L_idx >= 0 && vision_status.right_L_idx >= 0)
+            {
+                vision_status.ring_state = VISION_RING_NONE;
+                vision_status.ring_dir   = 0;
+                return 0U;
+            }
+            /* 阶段 1A：等待第 1 缺口（出环口）真正断开（inner_num<=8）再切阶段1B，防出弯误判导致从第1缺口逆行入环 */
+            if (bottom_open && inner_num <= 8) s_ring_open_cnt++; else s_ring_open_cnt = 0U;
             if (s_ring_open_cnt >= 2U)
             {
                 s_ring_use_inner           = 1U;
