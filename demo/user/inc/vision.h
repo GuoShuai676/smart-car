@@ -22,10 +22,13 @@
 #define VISION_IPM_OBSTACLE_WID_MAX (37.0f)     /* 路障判别最大赛道宽度阈值（cm，正常 45cm） */
 #define VISION_IPM_OBSTACLE_OFFSET  (13.0f)     /* 避障时贴安全直边的法向平移距离（cm） */
 
-#define VISION_RING_NONE            (0U)        /* 非环岛 */
-#define VISION_RING_APPROACH        (1U)        /* 1=发现环岛，沿外侧直边直行等内弧出现 */
-#define VISION_RING_ACTIVE          (2U)        /* 2=入环+环内+出环（切循内弧/外弧/出环锁） */
-#define VISION_RING_LEAVE           (3U)        /* 3=出环回主直道冷却防重入 */
+#define VISION_RING_NONE            (0U)        /* 0=非环岛 */
+#define VISION_RING_APPROACH        (1U)        /* 1=发现环岛，三段式过出环口与内岛 (my_zf 1->2) */
+#define VISION_RING_ENTER           (2U)        /* 2=入环切入，纯视觉外弧丢失->恢复确认进环 (my_zf 5->6) */
+#define VISION_RING_IN              (3U)        /* 3=环内纯视觉绕圈，自测曲率并检测外侧出环拐点 (my_zf 7) */
+#define VISION_RING_EXIT            (4U)        /* 4=出环补线，纯视觉等待外侧直道恢复 (my_zf 8) */
+#define VISION_RING_LEAVE           (5U)        /* 5=出环回主直道冷却防重入 (my_zf 9) */
+#define VISION_RING_ACTIVE          VISION_RING_ENTER
 
 typedef struct
 {
