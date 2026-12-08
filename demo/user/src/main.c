@@ -2,6 +2,7 @@
 #include "wifi_link.h"
 #include "vision.h"
 #include "control.h"
+#include "zf_device_imu660rb.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,6 +12,7 @@ AT_DTCM_SECTION_ALIGN(uint8 gray_image[IMG_H][IMG_W], 64);
 volatile uint32 camera_frame_seq = 0;
 static uint8    s_imu_ready      = 0U;
 static float    s_gyro_z_bias    = 0.0f;
+static float    s_imu_yaw_deg    = 0.0f;
 
 /* 从逐飞 MT9V03X 的 CSI DMA 双缓冲安全取出完整一帧灰度图 */
 static uint8 Camera_FetchGrayImage(void)
@@ -72,18 +74,20 @@ static void Hardware_Init(void)
     /* 5. 转向舵机（C30），开机回实测中值 */
     pwm_init(SERVO_MOTOR_PWM, SERVO_MOTOR_FREQ, SERVO_MOTOR_DUTY(SERVO_CENTER));
 
-    /* 6. IMU660RA 六轴陀螺仪（默认 SPI_4: C20~C23，开机静置 0.2s 自动校 Z 轴零偏） */
-    if (imu660ra_init() == 0U)
+    /* 6. IMU660RB 六轴陀螺仪（默认 SPI_4: C20~C23，上电等 250ms 稳态后再采 400ms 校 Z 轴零偏） */
+    if (imu660rb_init() == 0U)
     {
         float sum_gz = 0.0f;
         uint16 k;
-        for (k = 0U; k < 100U; k++)
+        system_delay_ms(250);
+        for (k = 0U; k < 200U; k++)
         {
-            imu660ra_get_gyro();
-            sum_gz += imu660ra_gyro_transition(imu660ra_gyro_z);
+            imu660rb_get_gyro();
+            sum_gz += imu660rb_gyro_transition(imu660rb_gyro_z);
             system_delay_ms(2);
         }
-        s_gyro_z_bias = sum_gz * 0.01f;
+        s_gyro_z_bias = sum_gz * 0.005f;
+        s_imu_yaw_deg = 0.0f;
         s_imu_ready   = 1U;
     }
 
@@ -137,7 +141,12 @@ int main(void)
                 waves[1] = steer_pd.output_cmd;
                 waves[2] = (float)vision_status.ring_state;
                 waves[3] = vision_status.ring_dist_cm;
-                waves[4] = vision_status.ring_yaw_deg;
+                waves[4] = s_imu_ready
+                               ? ((vision_status.ring_state >= VISION_RING_ENTER &&
+                                   vision_status.ring_state <= VISION_RING_EXIT)
+                                      ? vision_status.ring_yaw_deg
+                                      : s_imu_yaw_deg)
+                               : -999.0f;
                 waves[5] = (float)vision_status.left_L_idx;
                 waves[6] = (float)vision_status.right_L_idx;
                 waves[7] = (float)(vision_status.left_straight * 10U + vision_status.right_straight);
@@ -185,9 +194,10 @@ int main(void)
             if (s_imu_ready)
             {
                 float gz_dps;
-                imu660ra_get_gyro();
-                gz_dps = imu660ra_gyro_transition(imu660ra_gyro_z) - s_gyro_z_bias;
+                imu660rb_get_gyro();
+                gz_dps = imu660rb_gyro_transition(imu660rb_gyro_z) - s_gyro_z_bias;
                 if (fabsf(gz_dps) < 0.8f) gz_dps = 0.0f;
+                s_imu_yaw_deg += gz_dps * 0.005f;
                 Vision_AddGyroYawDeg(gz_dps * 0.005f);
             }
 
@@ -195,7 +205,12 @@ int main(void)
             waves[1] = steer_pd.output_cmd;
             waves[2] = (float)vision_status.ring_state;
             waves[3] = vision_status.ring_dist_cm;
-            waves[4] = vision_status.ring_yaw_deg;
+            waves[4] = s_imu_ready
+                           ? ((vision_status.ring_state >= VISION_RING_ENTER &&
+                               vision_status.ring_state <= VISION_RING_EXIT)
+                                  ? vision_status.ring_yaw_deg
+                                  : s_imu_yaw_deg)
+                           : -999.0f;
             waves[5] = (float)vision_status.left_L_idx;
             waves[6] = (float)vision_status.right_L_idx;
             waves[7] = (float)(vision_status.left_straight * 10U + vision_status.right_straight);
