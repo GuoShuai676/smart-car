@@ -111,3 +111,179 @@ float Steer_UpdatePurePursuit(float target_x, float target_y)
     float angle_deg = atan2f(dx, dy) * RAD_TO_DEG_F;
     return Steer_Update(angle_deg);
 }
+
+/* ============================================================================
+ * 电机双轮速度闭环 PI + 前馈 + 差速控制（5ms 周期调用）
+ * ============================================================================ */
+
+MotorCtrl motor_ctrl;
+
+static void Motor_ApplyOutputs(float duty_l, float duty_r)
+{
+#ifdef MOTOR1_PWM
+    float dl = Steer_Clamp(duty_l, -MOTOR_DUTY_LIMIT, MOTOR_DUTY_LIMIT);
+    float dr = Steer_Clamp(duty_r, -MOTOR_DUTY_LIMIT, MOTOR_DUTY_LIMIT);
+    uint8 rev1 = (MOTOR1_FORWARD_DIR_LEVEL == GPIO_HIGH) ? GPIO_LOW : GPIO_HIGH;
+    uint8 rev2 = (MOTOR2_FORWARD_DIR_LEVEL == GPIO_HIGH) ? GPIO_LOW : GPIO_HIGH;
+
+    motor_ctrl.duty_l = dl;
+    motor_ctrl.duty_r = dr;
+
+    if (dl >= 0.0f)
+    {
+        pwm_set_duty(MOTOR1_PWM, 0U);
+        gpio_set_level(MOTOR1_DIR, MOTOR1_FORWARD_DIR_LEVEL);
+        pwm_set_duty(MOTOR1_PWM, (uint32)dl);
+    }
+    else
+    {
+        pwm_set_duty(MOTOR1_PWM, 0U);
+        gpio_set_level(MOTOR1_DIR, rev1);
+        pwm_set_duty(MOTOR1_PWM, (uint32)(-dl));
+    }
+
+    if (dr >= 0.0f)
+    {
+        pwm_set_duty(MOTOR2_PWM, 0U);
+        gpio_set_level(MOTOR2_DIR, MOTOR2_FORWARD_DIR_LEVEL);
+        pwm_set_duty(MOTOR2_PWM, (uint32)dr);
+    }
+    else
+    {
+        pwm_set_duty(MOTOR2_PWM, 0U);
+        gpio_set_level(MOTOR2_DIR, rev2);
+        pwm_set_duty(MOTOR2_PWM, (uint32)(-dr));
+    }
+#else
+    motor_ctrl.duty_l = duty_l;
+    motor_ctrl.duty_r = duty_r;
+#endif
+}
+
+void Motor_Init(void)
+{
+    motor_ctrl.target_mps  = 0.0f;
+    motor_ctrl.kp          = MOTOR_SPEED_KP_DEFAULT;
+    motor_ctrl.ki          = MOTOR_SPEED_KI_DEFAULT;
+    motor_ctrl.kf          = MOTOR_SPEED_KF_DEFAULT;
+    motor_ctrl.diff_gain   = MOTOR_DIFF_GAIN_DEFAULT;
+    motor_ctrl.speed_l_mps = 0.0f;
+    motor_ctrl.speed_r_mps = 0.0f;
+    motor_ctrl.int_l       = 0.0f;
+    motor_ctrl.int_r       = 0.0f;
+    motor_ctrl.duty_l      = 0.0f;
+    motor_ctrl.duty_r      = 0.0f;
+    motor_ctrl.open_duty   = 0.0f;
+    motor_ctrl.enable      = 0U; /* 开机默认关闭电机，发 RUN 1 后才允许转动 */
+
+    Motor_ApplyOutputs(0.0f, 0.0f);
+}
+
+void Motor_SetEnable(uint8 enable)
+{
+    motor_ctrl.enable = (enable != 0U) ? 1U : 0U;
+    if (!motor_ctrl.enable)
+    {
+        motor_ctrl.int_l = 0.0f;
+        motor_ctrl.int_r = 0.0f;
+        Motor_ApplyOutputs(0.0f, 0.0f);
+    }
+}
+
+void Motor_SetTargetSpeed(float target_mps)
+{
+    motor_ctrl.target_mps = Steer_Clamp(target_mps, -MOTOR_TARGET_MPS_MAX, MOTOR_TARGET_MPS_MAX);
+    motor_ctrl.open_duty  = 0.0f; /* 设定目标速度时自动退出开环测试模式 */
+    if (fabsf(motor_ctrl.target_mps) >= 0.02f)
+    {
+        motor_ctrl.enable = 1U;   /* 发非零速度时自动使能电机，防止忘发或覆盖 RUN 1 */
+    }
+    else
+    {
+        motor_ctrl.int_l = 0.0f;
+        motor_ctrl.int_r = 0.0f;
+        Motor_ApplyOutputs(0.0f, 0.0f);
+    }
+}
+
+void Motor_SetGains(float kp, float ki, float kf)
+{
+    if (kp >= 0.0f && kp <= 10000.0f) motor_ctrl.kp = kp;
+    if (ki >= 0.0f && ki <= 2000.0f)  motor_ctrl.ki = ki;
+    if (kf >= 0.0f && kf <= 5000.0f)  motor_ctrl.kf = kf;
+}
+
+void Motor_SetDiffGain(float diff_gain)
+{
+    motor_ctrl.diff_gain = Steer_Clamp(diff_gain, 0.0f, 0.8f);
+}
+
+void Motor_SetOpenDuty(float duty)
+{
+    motor_ctrl.open_duty = Steer_Clamp(duty, -MOTOR_DUTY_LIMIT, MOTOR_DUTY_LIMIT);
+    if (fabsf(motor_ctrl.open_duty) < 1.0f)
+    {
+        motor_ctrl.open_duty = 0.0f;
+        Motor_ApplyOutputs(0.0f, 0.0f);
+    }
+    else
+    {
+        motor_ctrl.enable = 1U;   /* 发非零开环占空比时自动使能电机 */
+    }
+    motor_ctrl.int_l = 0.0f;
+    motor_ctrl.int_r = 0.0f;
+}
+
+void Motor_Update(int16 enc_left, int16 enc_right, float steer_angle_deg)
+{
+#ifdef ENCODER_COUNTS_PER_M
+    const float enc_to_mps = 200.0f / ENCODER_COUNTS_PER_M; /* 5ms 周期 -> *200Hz */
+#else
+    const float enc_to_mps = 200.0f / 439.0f;
+#endif
+    float raw_l = (float)enc_left  * enc_to_mps;
+    float raw_r = (float)enc_right * enc_to_mps;
+
+    /* 一阶低通平滑编码器量化抖动（时间常数约 15ms） */
+    motor_ctrl.speed_l_mps += 0.25f * (raw_l - motor_ctrl.speed_l_mps);
+    motor_ctrl.speed_r_mps += 0.25f * (raw_r - motor_ctrl.speed_r_mps);
+
+    if (!motor_ctrl.enable)
+    {
+        motor_ctrl.int_l = 0.0f;
+        motor_ctrl.int_r = 0.0f;
+        Motor_ApplyOutputs(0.0f, 0.0f);
+        return;
+    }
+
+    /* 开环占空比测试模式（P25 非 0 时生效，用于新电机首次核对转向与编码器正负） */
+    if (motor_ctrl.open_duty != 0.0f)
+    {
+        Motor_ApplyOutputs(motor_ctrl.open_duty, motor_ctrl.open_duty);
+        return;
+    }
+
+    if (fabsf(motor_ctrl.target_mps) < 0.02f)
+    {
+        motor_ctrl.int_l = 0.0f;
+        motor_ctrl.int_r = 0.0f;
+        Motor_ApplyOutputs(0.0f, 0.0f);
+        return;
+    }
+
+    /* 弯道差速：steer_angle_deg > 0 为右转 -> 左轮(外)略快、右轮(内)略慢 */
+    float diff_ratio = Steer_Clamp(steer_angle_deg * (1.0f / 45.0f), -1.0f, 1.0f) * motor_ctrl.diff_gain;
+    float tgt_l = motor_ctrl.target_mps * (1.0f + diff_ratio);
+    float tgt_r = motor_ctrl.target_mps * (1.0f - diff_ratio);
+
+    float err_l = tgt_l - motor_ctrl.speed_l_mps;
+    float err_r = tgt_r - motor_ctrl.speed_r_mps;
+
+    motor_ctrl.int_l = Steer_Clamp(motor_ctrl.int_l + motor_ctrl.ki * err_l, -MOTOR_DUTY_LIMIT * 0.6f, MOTOR_DUTY_LIMIT * 0.6f);
+    motor_ctrl.int_r = Steer_Clamp(motor_ctrl.int_r + motor_ctrl.ki * err_r, -MOTOR_DUTY_LIMIT * 0.6f, MOTOR_DUTY_LIMIT * 0.6f);
+
+    float out_l = motor_ctrl.kf * tgt_l + motor_ctrl.kp * err_l + motor_ctrl.int_l;
+    float out_r = motor_ctrl.kf * tgt_r + motor_ctrl.kp * err_r + motor_ctrl.int_r;
+
+    Motor_ApplyOutputs(out_l, out_r);
+}

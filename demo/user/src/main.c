@@ -87,10 +87,11 @@ static void Hardware_Init(void)
         s_imu_ready   = 1U;
     }
 
-    /* 7. ESP32-S3-Zero 双向 SPI 接口、基础视觉与舵机 PD 初始化 */
+    /* 7. ESP32-S3-Zero 双向 SPI 接口、基础视觉、舵机 PD 与电机速度环初始化 */
     WifiLink_Init();
     Vision_Init();
     Steer_Init();
+    Motor_Init();
 
     /* 8. 中断优先级与周期控制定时器（5 ms） */
     interrupt_set_priority(PIT_IRQn, 4);
@@ -101,7 +102,7 @@ static void Hardware_Init(void)
 int main(void)
 {
     uint32 now_ms = 0U;
-    float waves[10] = {0.0f};
+    float waves[12] = {0.0f};
     WifiRxCmd rx_cmd;
     char ip_str[16] = "IP:wait...";
 
@@ -142,7 +143,9 @@ int main(void)
                 waves[7] = (float)(vision_status.left_straight * 10U + vision_status.right_straight);
                 waves[8] = (float)vision_left_res_num;
                 waves[9] = (float)vision_right_res_num;
-                WifiLink_SendImageAndWaveDMA(vision_vis[0], waves, 10U, now_ms);
+                waves[10] = motor_ctrl.speed_l_mps;
+                waves[11] = motor_ctrl.speed_r_mps;
+                WifiLink_SendImageAndWaveDMA(vision_vis[0], waves, 12U, now_ms);
             }
 
             /* 每 4 帧刷新一次 TFT180 屏幕（约 15 FPS） */
@@ -177,6 +180,7 @@ int main(void)
             pit_control_flag = 0;
             now_ms += (CONTROL_PIT_PERIOD_US / 1000U);
             Vision_AddOdomCm(odom_step_cm);
+            Motor_Update(encoder_left, encoder_right, steer_pd.angle_error_deg);
 
             if (s_imu_ready)
             {
@@ -197,7 +201,9 @@ int main(void)
             waves[7] = (float)(vision_status.left_straight * 10U + vision_status.right_straight);
             waves[8] = (float)vision_left_res_num;
             waves[9] = (float)vision_right_res_num;
-            WifiLink_SendWaveDMA(waves, 10U, now_ms);
+            waves[10] = motor_ctrl.speed_l_mps;
+            waves[11] = motor_ctrl.speed_r_mps;
+            WifiLink_SendWaveDMA(waves, 12U, now_ms);
 
             if (WifiLink_PollCmd(&rx_cmd))
             {
@@ -224,11 +230,9 @@ int main(void)
                 }
                 else if (rx_cmd.cmd_type == WIFI_CMD_RUN_STATE)
                 {
-                    Steer_SetEnable((rx_cmd.value >= 0.5f) ? 1U : 0U);
-                }
-                else if (rx_cmd.cmd_type == WIFI_CMD_RUN_STATE)
-                {
-                    Steer_SetEnable((rx_cmd.value >= 0.5f) ? 1U : 0U);
+                    uint8 run_en = (rx_cmd.value >= 0.5f) ? 1U : 0U;
+                    Steer_SetEnable(run_en);
+                    Motor_SetEnable(run_en);
                 }
                 else if (rx_cmd.cmd_type == WIFI_CMD_SET_PARAM)
                 {
@@ -254,6 +258,30 @@ int main(void)
                     else if (rx_cmd.param_id == 13U)
                     {
                         Steer_SetKp2(rx_cmd.value);
+                    }
+                    else if (rx_cmd.param_id == 20U)
+                    {
+                        Motor_SetTargetSpeed(rx_cmd.value);
+                    }
+                    else if (rx_cmd.param_id == 21U)
+                    {
+                        Motor_SetGains(rx_cmd.value, motor_ctrl.ki, motor_ctrl.kf);
+                    }
+                    else if (rx_cmd.param_id == 22U)
+                    {
+                        Motor_SetGains(motor_ctrl.kp, rx_cmd.value, motor_ctrl.kf);
+                    }
+                    else if (rx_cmd.param_id == 23U)
+                    {
+                        Motor_SetGains(motor_ctrl.kp, motor_ctrl.ki, rx_cmd.value);
+                    }
+                    else if (rx_cmd.param_id == 24U)
+                    {
+                        Motor_SetDiffGain(rx_cmd.value);
+                    }
+                    else if (rx_cmd.param_id == 25U)
+                    {
+                        Motor_SetOpenDuty(rx_cmd.value);
                     }
                 }
             }
