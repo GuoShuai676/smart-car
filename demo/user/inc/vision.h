@@ -100,6 +100,7 @@ void  Vision_Init(void);
 void  Vision_SetVisMode(uint8 mode);
 void  Vision_AddOdomCm(float delta_cm);
 void  Vision_AddGyroYawDeg(float delta_deg);
+void  Vision_ResetRingState(void);
 uint8 Vision_PointToIPM(float src_x, float src_y, float *dst_x, float *dst_y);
 uint8 Vision_GetIpmAimPoint(float origin_x, float origin_y, float lookahead_cm,
                             float *out_x, float *out_y);

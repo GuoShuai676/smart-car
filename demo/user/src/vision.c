@@ -37,11 +37,11 @@ static float  s_right_nms[VISION_IPM_MAX_PTS];
 VisionRowInfo vision_rows[IMG_H];
 VisionStatus  vision_status;
 
-/* 逆透视单应矩阵：原图 (x, y) -> 俯视图 (X, Y)，45cm 十字标定，1 像素 = 1 cm，中心 (94, 80) */
+/* 逆透视单应矩阵：原图 (x, y) -> 俯视图 (X, Y)，45x45cm 十字重新标定，1 像素 = 1 cm，中心 (94, 80) */
 static const float s_ipm_rot[3][3] = {
-    {  5.883634f,  14.132596f, -432.072775f },
-    {  0.461853f,  22.482444f, -571.952814f },
-    {  0.001666f,   0.151409f,    1.000000f }
+    {   3.533906f,   8.833558f, -232.884467f },
+    {   0.086387f,  14.004661f, -293.873078f },
+    {   0.000067f,   0.094478f,    1.000000f }
 };
 
 uint8 Vision_PointToIPM(float src_x, float src_y, float *dst_x, float *dst_y)
@@ -516,7 +516,7 @@ static int16 Vision_ScanRingFarMid(int8 ring_dir, float far_pts[][2], int16 max_
                 float mx = 0.5f * (float)(lx + rx);
                 if (Vision_PointToIPM(mx, (float)r, &ox, &oy))
                 {
-                    uint8 on_inner = (ring_dir < 0) ? (uint8)(ox <= 88.0f) : (uint8)(ox >= 100.0f);
+                    uint8 on_inner = (ring_dir < 0) ? (uint8)(ox <= 70.0f) : (uint8)(ox >= 118.0f);
                     if (on_inner && oy >= 12.0f && oy <= 95.0f)
                     {
                         far_pts[cnt][0] = ox;
@@ -678,6 +678,23 @@ static float  s_ring_entry_x0     = 94.0f;
 static float  s_ring_loop_dx_sum  = 0.0f;
 static uint16 s_ring_loop_dx_cnt  = 0U;
 
+/* 停车或重新发车时彻底复位环岛状态机，防止残留状态或搬车误触带入下一圈 */
+void Vision_ResetRingState(void)
+{
+    vision_status.ring_state     = VISION_RING_NONE;
+    vision_status.ring_dir       = 0;
+    vision_status.ring_enter_src = 0U;
+    vision_status.ring_dist_cm   = 0.0f;
+    vision_status.ring_yaw_deg   = 0.0f;
+    s_ring_exit_lock             = 0U;
+    s_ring_open_cnt              = 0U;
+    s_ring_inner_cnt             = 0U;
+    s_ring_use_inner             = 0U;
+    s_ring_back_cm               = 0.0f;
+    s_ring_loop_dx_sum           = 0.0f;
+    s_ring_loop_dx_cnt           = 0U;
+}
+
 /* 编码器里程累加（每 5ms 在主循环 PIT 节拍调用，单位 cm） */
 void Vision_AddOdomCm(float delta_cm)
 {
@@ -836,6 +853,26 @@ static uint8 Vision_UpdateRingStateMachine(void)
         /* 过出环口与内岛弧期间始终沿外侧直道行驶 */
         Vision_SelectSideMid((vision_status.ring_dir < 0) ? 0U : 1U);
 
+        /* 纯视觉防误入环：1A/1B/1C 任意阶段若双侧同时为长直道（str==11 连续 3 帧），说明在主直道而非环岛，立刻退环 */
+        {
+            static uint8 s_both_str_cnt = 0U;
+            if (vision_status.left_straight && vision_status.right_straight)
+            {
+                if (++s_both_str_cnt >= 3U)
+                {
+                    s_both_str_cnt           = 0U;
+                    vision_status.ring_state = VISION_RING_NONE;
+                    vision_status.ring_dir   = 0;
+                    s_ring_use_inner         = 0U;
+                    return 0U;
+                }
+            }
+            else
+            {
+                s_both_str_cnt = 0U;
+            }
+        }
+
         if (s_ring_use_inner == 0U)
         {
             /* 状态1A双侧同时检出L拐点 -> 确认为斜十字，立刻退环交还十字补线 */
@@ -863,11 +900,11 @@ static uint8 Vision_UpdateRingStateMachine(void)
         }
         else if (s_ring_use_inner == 1U)
         {
-            /* 阶段 1B：直行通过第 1 缺口，纯视觉等待内岛圆弧进入近端下 1/4 画面（y>=92 且 >=8 点），抗横向偏斜且与半径无关 */
+            /* 阶段 1B：直行通过第 1 缺口，纯视觉等待内岛圆弧进入近端（y>=82 且 >14 点，连续两帧闭口），与 1C 的 <=14 无重叠防弯道误穿透 */
             uint8 inner_near = (vision_status.ring_dir < 0)
-                                   ? (uint8)(vision_status.start_left_found && vision_status.start_left_y >= 92)
-                                   : (uint8)(vision_status.start_right_found && vision_status.start_right_y >= 92);
-            if ((!bottom_open || inner_near) && inner_num >= 8) s_ring_inner_cnt++; else s_ring_inner_cnt = 0U;
+                                   ? (uint8)(vision_status.start_left_found && vision_status.start_left_y >= 82)
+                                   : (uint8)(vision_status.start_right_found && vision_status.start_right_y >= 82);
+            if (!bottom_open && inner_near && inner_num > 14) s_ring_inner_cnt++; else s_ring_inner_cnt = 0U;
             if (s_ring_inner_cnt >= 2U)
             {
                 s_ring_use_inner           = 2U;
@@ -881,13 +918,12 @@ static uint8 Vision_UpdateRingStateMachine(void)
                 vision_status.ring_dir   = 0;
                 return 0U;
             }
+            return 1U;
         }
-
-        if (s_ring_use_inner == 2U)
+        else if (s_ring_use_inner == 2U)
         {
-            /* 阶段 1C：内岛圆弧离开、第 2 缺口（真实入环口）打开 -> 切入状态 2（纯视觉，适配大小环） */
-            if (bottom_open && inner_num <= 8) s_ring_open_cnt++; else s_ring_open_cnt = 0U;
-            if (s_ring_open_cnt >= 2U && vision_status.ring_dist_cm >= 15.0f)
+            /* 阶段 1C：纯视觉精准入环（零距离门槛，适配大小环）——内岛圆弧缩至 <=10 点或底边开口立即切入状态 2 并当帧打舵 */
+            if (bottom_open || inner_num <= 10)
             {
                 vision_status.ring_enter_src = 1U;
                 vision_status.ring_state     = VISION_RING_ENTER;
@@ -899,6 +935,7 @@ static uint8 Vision_UpdateRingStateMachine(void)
                 s_ring_loop_dx_sum           = 0.0f;
                 s_ring_loop_dx_cnt           = 0U;
                 s_ring_entry_x0 = (vision_status.ipm_aim_valid) ? vision_status.ipm_aim_x : 94.0f;
+                /* 不 return，直接落入下方 VISION_RING_ENTER 当帧立即输出入环转向线 */
             }
             else if (vision_status.ring_dist_cm >= 260.0f)
             {
@@ -906,8 +943,15 @@ static uint8 Vision_UpdateRingStateMachine(void)
                 vision_status.ring_dir   = 0;
                 return 0U;
             }
+            else
+            {
+                return 1U;
+            }
         }
-        return 1U;
+        else
+        {
+            return 1U;
+        }
     }
 
     /* 状态 2（my_zf 5->6->7）：优先类十字扫描环内远端分岔拉通补线，扫不到时退回对称内切引导线 */
@@ -1001,52 +1045,54 @@ static uint8 Vision_UpdateRingStateMachine(void)
             }
         }
 
+        (void)inner_left;
+        (void)inner_num;
         if (vision_mid_ipm_num < 4)
         {
-            if (inner_num >= 5)
+            /* 外线短暂丢失时直接按本环自测曲率续圆，绝不切回内岛中线防猛打反向满舵 */
+            float loop_dx = (s_ring_loop_dx_cnt >= 5U)
+                                ? (s_ring_loop_dx_sum / (float)s_ring_loop_dx_cnt)
+                                : 42.0f;
+            float x0 = 94.0f;
+            float y0 = 115.0f;
+            float x1;
+            float y1 = 55.0f;
+            int16 k;
+            if (loop_dx < 24.0f) loop_dx = 24.0f;
+            if (loop_dx > 68.0f) loop_dx = 68.0f;
+            x1 = 94.0f + ((vision_status.ring_dir < 0) ? -loop_dx : loop_dx);
+            vision_mid_ipm_num = 0;
+            for (k = 0; k <= 20 && vision_mid_ipm_num < VISION_IPM_MAX_PTS; k++)
             {
-                Vision_SelectSideMid(inner_left);
-            }
-            else
-            {
-                float loop_dx = (s_ring_loop_dx_cnt >= 5U)
-                                    ? (s_ring_loop_dx_sum / (float)s_ring_loop_dx_cnt)
-                                    : 42.0f;
-                float x0 = 94.0f;
-                float y0 = 115.0f;
-                float x1;
-                float y1 = 55.0f;
-                int16 k;
-                if (loop_dx < 24.0f) loop_dx = 24.0f;
-                if (loop_dx > 68.0f) loop_dx = 68.0f;
-                x1 = 94.0f + ((vision_status.ring_dir < 0) ? -loop_dx : loop_dx);
-                vision_mid_ipm_num = 0;
-                for (k = 0; k <= 20 && vision_mid_ipm_num < VISION_IPM_MAX_PTS; k++)
-                {
-                    float t = (float)k * 0.05f;
-                    vision_mid_ipm[vision_mid_ipm_num][0] = x0 + (x1 - x0) * t;
-                    vision_mid_ipm[vision_mid_ipm_num][1] = y0 + (y1 - y0) * t;
-                    vision_mid_ipm_num++;
-                }
+                float t = (float)k * 0.05f;
+                vision_mid_ipm[vision_mid_ipm_num][0] = x0 + (x1 - x0) * t;
+                vision_mid_ipm[vision_mid_ipm_num][1] = y0 + (y1 - y0) * t;
+                vision_mid_ipm_num++;
             }
         }
 
-        /* 纯视觉出环拐点检测（my_zf 7->8）：绕行 >=100cm 后外侧出现近处外拐点（<=20）立即切出环 */
-        if (vision_status.ring_dist_cm >= 100.0f && outer_L >= 0 && outer_L <= 20)
+        /* 大小环不敏感出环拐点检测：有陀螺仪按偏航角 >=110° 门控，无陀螺仪退回 >=50cm，外侧近处 L 拐点一出现立刻切出环 */
         {
-            s_ring_open_cnt++;
-        }
-        else
-        {
-            s_ring_open_cnt = 0U;
-        }
-        if (s_ring_open_cnt >= 2U || (vision_status.ring_dist_cm >= 100.0f && outer_L >= 0 && outer_L <= 14))
-        {
-            vision_status.ring_state   = VISION_RING_EXIT;
-            vision_status.ring_dist_cm = 0.0f;
-            s_ring_open_cnt            = 0U;
-            s_ring_inner_cnt           = 0U;
-            s_ring_use_inner           = 0U;
+            float abs_yaw = fabsf(vision_status.ring_yaw_deg);
+            uint8 exit_ready = (abs_yaw > 1.0f)
+                                   ? (uint8)(abs_yaw >= 110.0f)
+                                   : (uint8)(vision_status.ring_dist_cm >= 50.0f);
+            if (exit_ready && outer_L >= 0 && outer_L <= 20)
+            {
+                s_ring_open_cnt++;
+            }
+            else
+            {
+                s_ring_open_cnt = 0U;
+            }
+            if (s_ring_open_cnt >= 2U || (exit_ready && outer_L >= 0 && outer_L <= 14))
+            {
+                vision_status.ring_state   = VISION_RING_EXIT;
+                vision_status.ring_dist_cm = 0.0f;
+                s_ring_open_cnt            = 0U;
+                s_ring_inner_cnt           = 0U;
+                s_ring_use_inner           = 0U;
+            }
         }
         return 1U;
     }

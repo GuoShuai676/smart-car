@@ -1,4 +1,5 @@
 #include "control.h"
+#include "vision.h"
 #include <math.h>
 
 #define RAD_TO_DEG_F                (57.2957795f)
@@ -65,9 +66,41 @@ void Steer_SetEnable(uint8 enable)
     }
 }
 
+/* 3x3 双线性模糊查表：行 = |e| 归一化 [0, 0.5, 1.0]，列 = 同向变化率 ec_dir [-1(回正), 0(稳态), +1(发散)] */
+static float Steer_FuzzyLookup3x3(const float tbl[3][3], float u_e, float u_ec)
+{
+    float re = Steer_Clamp(u_e, 0.0f, 1.0f) * 2.0f;
+    float rc = (Steer_Clamp(u_ec, -1.0f, 1.0f) + 1.0f); /* [0, 2] */
+    int i0 = (re >= 1.0f) ? 1 : 0;
+    int j0 = (rc >= 1.0f) ? 1 : 0;
+    float fe = re - (float)i0;
+    float fc = rc - (float)j0;
+    float v0 = tbl[i0][j0]     * (1.0f - fc) + tbl[i0][j0 + 1]     * fc;
+    float v1 = tbl[i0 + 1][j0] * (1.0f - fc) + tbl[i0 + 1][j0 + 1] * fc;
+    return v0 * (1.0f - fe) + v1 * fe;
+}
+
 /* angle_error_deg > 0 表示预瞄点在右侧 -> 需要右转 -> 舵机命令值减小 */
 float Steer_Update(float angle_error_deg)
 {
+    static const float s_fuzzy_kp[3][3] = {
+        /* 回正(-1)  稳态(0)  发散(+1) */
+        { 0.80f,     0.85f,   1.05f }, /* |e| 小（直道防抖） */
+        { 0.95f,     1.15f,   1.35f }, /* |e| 中（中弯稳跟） */
+        { 1.15f,     1.45f,   1.65f }  /* |e| 大（急弯强打） */
+    };
+    static const float s_fuzzy_kd[3][3] = {
+        /* 回正(-1)  稳态(0)  发散(+1) */
+        { 1.15f,     1.00f,   0.90f }, /* |e| 小 */
+        { 1.45f,     1.05f,   0.75f }, /* |e| 中（出弯增阻尼） */
+        { 1.80f,     1.10f,   0.55f }  /* |e| 大（急入弯放舵，出急弯强反打防甩尾） */
+    };
+
+    float abs_e;
+    float ec_dir;
+    float kp_mul;
+    float kd_mul;
+    float kd_eff;
     float diff;
     float kp_eff;
     float pd_out;
@@ -88,11 +121,17 @@ float Steer_Update(float angle_error_deg)
         steer_pd.initialized = 1U;
     }
 
-    diff = angle_error_deg - steer_pd.last_error;
+    diff = Steer_Clamp(angle_error_deg - steer_pd.last_error, -15.0f, 15.0f);
     steer_pd.last_error = angle_error_deg;
 
-    kp_eff = steer_pd.kp + steer_pd.kp2 * fabsf(angle_error_deg);
-    pd_out = kp_eff * angle_error_deg + steer_pd.kd * diff;
+    abs_e  = fabsf(angle_error_deg);
+    ec_dir = (angle_error_deg >= 0.0f) ? diff : -diff;
+    kp_mul = Steer_FuzzyLookup3x3(s_fuzzy_kp, abs_e * (1.0f / 30.0f), ec_dir * (1.0f / 8.0f));
+    kd_mul = Steer_FuzzyLookup3x3(s_fuzzy_kd, abs_e * (1.0f / 30.0f), ec_dir * (1.0f / 8.0f));
+
+    kp_eff = steer_pd.kp * kp_mul + steer_pd.kp2 * abs_e;
+    kd_eff = steer_pd.kd * kd_mul;
+    pd_out = kp_eff * angle_error_deg + kd_eff * diff;
     cmd    = SERVO_CENTER - pd_out;
     cmd    = Steer_Clamp(cmd, SERVO_R_MAX, SERVO_L_MAX);
 
@@ -167,6 +206,7 @@ void Motor_Init(void)
     motor_ctrl.ki          = MOTOR_SPEED_KI_DEFAULT;
     motor_ctrl.kf          = MOTOR_SPEED_KF_DEFAULT;
     motor_ctrl.diff_gain   = MOTOR_DIFF_GAIN_DEFAULT;
+    motor_ctrl.corner_slow = MOTOR_CORNER_SLOW_DEFAULT;
     motor_ctrl.speed_l_mps = 0.0f;
     motor_ctrl.speed_r_mps = 0.0f;
     motor_ctrl.int_l       = 0.0f;
@@ -197,6 +237,7 @@ void Motor_SetTargetSpeed(float target_mps)
     if (fabsf(motor_ctrl.target_mps) >= 0.02f)
     {
         motor_ctrl.enable = 1U;   /* 发非零速度时自动使能电机，防止忘发或覆盖 RUN 1 */
+        steer_pd.enable   = 1U;   /* 同步解锁舵机，防止单发 P20 时舵机锁死在中值 */
     }
     else
     {
@@ -215,7 +256,12 @@ void Motor_SetGains(float kp, float ki, float kf)
 
 void Motor_SetDiffGain(float diff_gain)
 {
-    motor_ctrl.diff_gain = Steer_Clamp(diff_gain, 0.0f, 0.8f);
+    motor_ctrl.diff_gain = Steer_Clamp(diff_gain, 0.0f, 1.5f);
+}
+
+void Motor_SetCornerSlow(float ratio)
+{
+    motor_ctrl.corner_slow = Steer_Clamp(ratio, 0.0f, 0.55f);
 }
 
 void Motor_SetOpenDuty(float duty)
@@ -229,6 +275,7 @@ void Motor_SetOpenDuty(float duty)
     else
     {
         motor_ctrl.enable = 1U;   /* 发非零开环占空比时自动使能电机 */
+        steer_pd.enable   = 1U;   /* 同步解锁舵机，防止单发 P25 时舵机锁死在中值 */
     }
     motor_ctrl.int_l = 0.0f;
     motor_ctrl.int_r = 0.0f;
@@ -256,10 +303,58 @@ void Motor_Update(int16 enc_left, int16 enc_right, float steer_angle_deg)
         return;
     }
 
-    /* 开环占空比测试模式（P25 非 0 时生效，用于新电机首次核对转向与编码器正负） */
+    /* 阿克曼几何差速 + 弯道按打角自动降速（直道满速、急弯自动回落防飘出界） */
+    float scale_l = 1.0f;
+    float scale_r = 1.0f;
+    float half_span = 0.5f * ((float)SERVO_L_MAX - (float)SERVO_R_MAX);
+    float steer_norm = (half_span > 1.0e-3f)
+                           ? Steer_Clamp(((float)SERVO_CENTER - steer_pd.output_cmd) / half_span, -1.0f, 1.0f)
+                           : 0.0f;
+    float abs_sn = fabsf(steer_norm);
+    float corner_scale = 1.0f;
+    (void)steer_angle_deg;
+
+    if (motor_ctrl.corner_slow > 1.0e-4f)
+    {
+        if (abs_sn > 0.12f)
+        {
+            float eff = (abs_sn - 0.12f) * (1.0f / 0.88f);
+            corner_scale = 1.0f - motor_ctrl.corner_slow * eff;
+        }
+        /* 识别到环岛（状态 1/2）提前降速稳吃入环口，进环后由打角自动适配大小环 */
+        if (vision_status.ring_state == VISION_RING_APPROACH ||
+            vision_status.ring_state == VISION_RING_ENTER)
+        {
+            float ring_scale = 1.0f - motor_ctrl.corner_slow;
+            if (ring_scale < corner_scale) corner_scale = ring_scale;
+        }
+        if (corner_scale < 0.45f) corner_scale = 0.45f;
+    }
+
+    if (motor_ctrl.diff_gain > 1.0e-4f)
+    {
+        float delta_rad = steer_norm * (MOTOR_ACKERMANN_MAX_DEG / RAD_TO_DEG_F);
+        float r = Steer_Clamp(motor_ctrl.diff_gain * tanf(delta_rad), -0.55f, 0.55f);
+        if (r > 0.0f)
+        {
+            /* 右转：左轮(外)=1.0，右轮(内)=(1-r)/(1+r) */
+            scale_r = (1.0f - r) / (1.0f + r);
+        }
+        else if (r < 0.0f)
+        {
+            /* 左转：右轮(外)=1.0，左轮(内)=(1-|r|)/(1+|r|) */
+            float ar = -r;
+            scale_l = (1.0f - ar) / (1.0f + ar);
+        }
+    }
+
+    scale_l *= corner_scale;
+    scale_r *= corner_scale;
+
+    /* 开环占空比模式（P25 非 0 时生效，同步应用阿克曼差速） */
     if (motor_ctrl.open_duty != 0.0f)
     {
-        Motor_ApplyOutputs(motor_ctrl.open_duty, motor_ctrl.open_duty);
+        Motor_ApplyOutputs(motor_ctrl.open_duty * scale_l, motor_ctrl.open_duty * scale_r);
         return;
     }
 
@@ -271,10 +366,9 @@ void Motor_Update(int16 enc_left, int16 enc_right, float steer_angle_deg)
         return;
     }
 
-    /* 弯道差速：steer_angle_deg > 0 为右转 -> 左轮(外)略快、右轮(内)略慢 */
-    float diff_ratio = Steer_Clamp(steer_angle_deg * (1.0f / 45.0f), -1.0f, 1.0f) * motor_ctrl.diff_gain;
-    float tgt_l = motor_ctrl.target_mps * (1.0f + diff_ratio);
-    float tgt_r = motor_ctrl.target_mps * (1.0f - diff_ratio);
+    /* 闭环目标速度同样应用阿克曼差速 */
+    float tgt_l = motor_ctrl.target_mps * scale_l;
+    float tgt_r = motor_ctrl.target_mps * scale_r;
 
     float err_l = tgt_l - motor_ctrl.speed_l_mps;
     float err_r = tgt_r - motor_ctrl.speed_r_mps;

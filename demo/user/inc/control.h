@@ -8,10 +8,10 @@
  * out = (kp + kp2 * |err|) * err + kd * (err - last_err)
  * ============================================================================ */
 
-#define STEER_KP_DEFAULT            (0.22f)     /* 默认一次比例系数（直道小误差更稳） */
+#define STEER_KP_DEFAULT            (0.24f)     /* 默认一次比例系数（模糊 PD 基准增益） */
 #define STEER_KP2_DEFAULT           (0.005f)    /* 默认二次增益系数（急弯大误差自动加大打角） */
-#define STEER_KD_DEFAULT            (0.20f)     /* 默认微分系数 */
-#define STEER_LOOKAHEAD_ROW_DEF     (65)        /* 默认预瞄行号（越小越远，范围 25..105） */
+#define STEER_KD_DEFAULT            (0.40f)     /* 默认微分系数（模糊 PD 基准阻尼，S 弯稳态整定） */
+#define STEER_LOOKAHEAD_ROW_DEF     (50)        /* 默认预瞄行号（R50 连续小环不打满舵切内界，范围 25..105） */
 #define STEER_ORIGIN_Y_OFFSET       (20.0f)     /* 车头/后轴参考点在底边下方的像素偏置 */
 
 typedef struct
@@ -51,7 +51,9 @@ float Steer_UpdatePurePursuit(float target_x, float target_y);
 #define MOTOR_SPEED_KP_DEFAULT      (500.0f)    /* 速度环比例系数（实车架空波形整定，原 1500 偏大） */
 #define MOTOR_SPEED_KI_DEFAULT      (20.0f)     /* 速度环积分系数（每 5ms 累加，兼顾低超调与两轮调平） */
 #define MOTOR_SPEED_KF_DEFAULT      (300.0f)    /* 速度前馈系数（实测空载斜率 ~300 duty/(m/s)） */
-#define MOTOR_DIFF_GAIN_DEFAULT     (0.0f)      /* 弯道差速系数（0=关闭） */
+#define MOTOR_DIFF_GAIN_DEFAULT     (0.22f)     /* 阿克曼差速系数 B/(2L)（P24 可调 0~1.5，0=关闭） */
+#define MOTOR_CORNER_SLOW_DEFAULT   (0.24f)     /* 弯道满舵降速比例（P26 可调 0~0.55，0=关闭） */
+#define MOTOR_ACKERMANN_MAX_DEG     (28.0f)     /* 舵机满舵对应的前轮最大等效转角（度） */
 #define MOTOR_DUTY_LIMIT            (6000.0f)   /* 安全占空比上限（满量程 10000） */
 #define MOTOR_TARGET_MPS_MAX        (3.5f)      /* 目标车速上限（m/s） */
 
@@ -61,7 +63,8 @@ typedef struct
     float kp;
     float ki;
     float kf;
-    float diff_gain;                /* 差速系数：内轮减速、外轮微增 */
+    float diff_gain;                /* 差速系数：内轮减速、外轮不加速 */
+    float corner_slow;              /* 弯道按打角自动降速比例（满舵时降速 corner_slow） */
     float speed_l_mps;              /* 滤波后左轮实测速度（m/s） */
     float speed_r_mps;              /* 滤波后右轮实测速度（m/s） */
     float int_l;                    /* 左轮积分项 */
@@ -79,6 +82,7 @@ void Motor_SetEnable(uint8 enable);
 void Motor_SetTargetSpeed(float target_mps);
 void Motor_SetGains(float kp, float ki, float kf);
 void Motor_SetDiffGain(float diff_gain);
+void Motor_SetCornerSlow(float ratio);
 void Motor_SetOpenDuty(float duty);
 void Motor_Update(int16 enc_left, int16 enc_right, float steer_angle_deg);
 

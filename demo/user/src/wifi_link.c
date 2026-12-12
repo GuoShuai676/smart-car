@@ -139,6 +139,7 @@ static void WifiLink_FillHeader(WifiTxHeader *hdr,
     hdr->img_h        = img_h;
     hdr->frame_seq    = ++s_tx_seq;
     hdr->wave_count   = n;
+    hdr->reserved     = (uint8)(s_last_rx_seq & 0xFFU);
     hdr->timestamp_ms = (uint16)(timestamp_ms & 0xFFFFU);
 
     if (waves != NULL && n > 0U)

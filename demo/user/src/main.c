@@ -246,6 +246,7 @@ int main(void)
                 else if (rx_cmd.cmd_type == WIFI_CMD_RUN_STATE)
                 {
                     uint8 run_en = (rx_cmd.value >= 0.5f) ? 1U : 0U;
+                    Vision_ResetRingState();
                     Steer_SetEnable(run_en);
                     Motor_SetEnable(run_en);
                 }
@@ -297,6 +298,10 @@ int main(void)
                     else if (rx_cmd.param_id == 25U)
                     {
                         Motor_SetOpenDuty(rx_cmd.value);
+                    }
+                    else if (rx_cmd.param_id == 26U)
+                    {
+                        Motor_SetCornerSlow(rx_cmd.value);
                     }
                 }
             }

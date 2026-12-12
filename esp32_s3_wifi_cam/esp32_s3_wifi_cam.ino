@@ -20,6 +20,7 @@
 #include <WiFi.h>
 #include <string.h>
 #include <stdio.h>
+#include "swd_wifi_bridge.h"
 
 #include "driver/spi_slave.h"
 #include "driver/gpio.h"
@@ -79,7 +80,7 @@ typedef struct __attribute__((packed))
     uint16_t img_h;
     uint16_t frame_seq;
     uint8_t  wave_count;
-    uint8_t  reserved;
+    uint8_t  ack_seq;
     uint16_t timestamp_ms;
     uint16_t header_sum;
     float    waves[WIFI_WAVE_MAX_CH];
@@ -122,8 +123,7 @@ static int8_t            s_img_sending_idx = -1;
 static uint16_t          s_img_w        = WIFI_IMG_W;
 static uint16_t          s_img_h        = WIFI_IMG_H;
 
-static WifiRxCmd         s_downlink_cmd;
-static uint16_t          s_cmd_seq      = 0;
+
 
 static volatile uint32_t s_stat_rx_ok     = 0;
 static volatile uint32_t s_stat_rx_bad    = 0;
@@ -167,6 +167,9 @@ static void IRAM_ATTR spi_post_trans_cb(spi_slave_transaction_t *trans)
 }
 
 /* ------------------------------ SPI-DMA 从机任务（Core 1） ------------------------------ */
+#include "downlink_queue.h"
+static DownlinkQueue s_downlink;
+
 static void spi_slave_task(void *arg)
 {
     (void)arg;
@@ -175,7 +178,8 @@ static void spi_slave_task(void *arg)
     for (;;)
     {
         xSemaphoreTake(s_cmd_mtx, portMAX_DELAY);
-        memcpy(s_spi_tx_buf, &s_downlink_cmd, sizeof(WifiRxCmd));
+        WifiRxCmd sent = s_downlink.front(millis());
+        memcpy(s_spi_tx_buf, &sent, sizeof(sent));
         xSemaphoreGive(s_cmd_mtx);
 
         memset(&t, 0, sizeof(t));
@@ -207,6 +211,9 @@ static void spi_slave_task(void *arg)
         }
 
         s_stat_rx_ok++;
+        xSemaphoreTake(s_cmd_mtx, portMAX_DELAY);
+        s_downlink.acknowledge(sent.seq, hdr.ack_seq);
+        xSemaphoreGive(s_cmd_mtx);
 
         xSemaphoreTake(s_data_mtx, portMAX_DELAY);
         if (hdr.wave_count > 0 && hdr.wave_count <= WIFI_WAVE_MAX_CH)
@@ -332,34 +339,47 @@ static void update_downlink_cmd(uint8_t cmd_type, uint16_t param_id, float value
     cmd.magic[1] = WIFI_RX_MAGIC1;
     cmd.version  = WIFI_PROTO_VERSION;
     cmd.cmd_type = cmd_type;
-    cmd.seq      = ++s_cmd_seq;
     cmd.param_id = param_id;
     cmd.value    = value;
-    cmd.checksum = sum_bytes((const uint8_t *)&cmd, WIFI_HEADER_BYTES - 2U);
 
     xSemaphoreTake(s_cmd_mtx, portMAX_DELAY);
-    s_downlink_cmd = cmd;
+    s_downlink.push(cmd, millis());
     xSemaphoreGive(s_cmd_mtx);
 }
 
 static void poll_tcp_commands(void)
 {
+    static char buf[128];
+    static size_t n = 0;
+    static bool discard = false;
     if (s_server.hasClient())
     {
+        if (s_pc_locked) update_downlink_cmd(WIFI_CMD_RUN_STATE, 0U, 0.0f);
+        n = 0;
+        discard = false;
         if (s_client) s_client.stop();
         s_client = s_server.available();
         s_client.setNoDelay(true);
     }
 
-    s_pc_locked = (s_client && s_client.connected());
+    bool connected = (s_client && s_client.connected());
+    if (s_pc_locked && !connected) update_downlink_cmd(WIFI_CMD_RUN_STATE, 0U, 0.0f);
+    s_pc_locked = connected;
     if (!s_pc_locked) return;
 
     while (s_client.available() > 0)
     {
-        char buf[128];
-        size_t n = s_client.readBytesUntil('\n', buf, sizeof(buf) - 1);
-        if (n == 0) break;
-        buf[n] = '\0';
+        int c = s_client.read();
+        if (c < 0) break;
+        if (c != '\n')
+        {
+            if (n < sizeof(buf) - 1 && c != 0) buf[n++] = (char)c;
+            else discard = true;
+            continue;
+        }
+        buf[n] = 0;
+        n = 0;
+        if (discard) { discard = false; continue; }
 
         char *p = buf;
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -435,7 +455,6 @@ void setup()
 
     s_data_mtx = xSemaphoreCreateMutex();
     s_cmd_mtx  = xSemaphoreCreateMutex();
-    memset(&s_downlink_cmd, 0, sizeof(s_downlink_cmd));
 
     s_spi_rx_buf = (uint8_t *)heap_caps_calloc(1, WIFI_FRAME_MAX_BYTES, MALLOC_CAP_DMA);
     s_spi_tx_buf = (uint8_t *)heap_caps_calloc(1, WIFI_FRAME_MAX_BYTES, MALLOC_CAP_DMA);
@@ -498,6 +517,7 @@ void setup()
     s_server.setNoDelay(true);
     s_telem_server.begin();
     s_telem_server.setNoDelay(true);
+    swd_bridge_init();
 
     /* 把 ESP32 的 IPv4 通过 MISO 下发给 RT1064 显示在屏幕上 */
     {
@@ -508,14 +528,12 @@ void setup()
         info.magic[1] = WIFI_RX_MAGIC1;
         info.version  = WIFI_PROTO_VERSION;
         info.cmd_type = WIFI_CMD_ESP_INFO;
-        info.seq      = ++s_cmd_seq;
         info.extra[0] = my_ip[0];
         info.extra[1] = my_ip[1];
         info.extra[2] = my_ip[2];
         info.extra[3] = my_ip[3];
-        info.checksum = sum_bytes((const uint8_t *)&info, WIFI_HEADER_BYTES - 2U);
         xSemaphoreTake(s_cmd_mtx, portMAX_DELAY);
-        s_downlink_cmd = info;
+        s_downlink.push(info, millis());
         xSemaphoreGive(s_cmd_mtx);
     }
 
@@ -533,6 +551,12 @@ void loop()
     static uint32_t prev_bad     = 0;
     static float    wave_local[WIFI_WAVE_MAX_CH];
 
+    swd_bridge_poll();
+    if (swd_bridge_is_connected())
+    {
+        /* 烧录期间跳过图传与 delay(1)，全速处理 SWD 流水线包 */
+        return;
+    }
     poll_tcp_commands();
 
     bool send_wave = false;
