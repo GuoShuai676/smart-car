@@ -808,41 +808,58 @@ static void Vision_SelectSideMid(uint8 use_left)
 /* 逆透视后 3 状态切边环岛逻辑（参考 CYH-NYY，左右完全对称；返回 1 表示本帧由环岛接管中线） */
 static uint8 Vision_UpdateRingStateMachine(void)
 {
-    /* 状态 0：检测入环（放宽到 idx<=20 提高高速检出率，配合对侧长直道防误触） */
+    /* 状态 0：检测入环（连续 2 帧防抖，防 90° 弯瞬时单帧 L 拐点误触） */
     if (vision_status.ring_state == VISION_RING_NONE)
     {
+        static uint8 s_ring_cand_cnt = 0U;
+        static int8  s_ring_cand_dir = 0;
+        int8 cand_dir = 0;
+
         if (vision_status.obstacle_side == 0U)
         {
             if (vision_status.right_straight &&
                 (vision_status.right_L_idx < 0 || vision_status.right_L_idx > 36) &&
                 vision_status.left_L_idx >= 0 && vision_status.left_L_idx <= 20)
             {
-                vision_status.ring_state     = VISION_RING_APPROACH;
-                vision_status.ring_dir       = -1; /* 左环岛 */
-                vision_status.ring_enter_src = 0U;
-                vision_status.ring_dist_cm   = 0.0f;
-                vision_status.ring_yaw_deg   = 0.0f;
-                s_ring_exit_lock             = 0U;
-                s_ring_open_cnt              = 0U;
-                s_ring_inner_cnt             = 0U;
-                s_ring_use_inner             = 0U;
-                s_ring_back_cm               = 0.0f;
+                cand_dir = -1; /* 左环岛 */
             }
             else if (vision_status.left_straight &&
                      (vision_status.left_L_idx < 0 || vision_status.left_L_idx > 36) &&
                      vision_status.right_L_idx >= 0 && vision_status.right_L_idx <= 20)
             {
-                vision_status.ring_state     = VISION_RING_APPROACH;
-                vision_status.ring_dir       = 1;  /* 右环岛 */
-                vision_status.ring_enter_src = 0U;
-                vision_status.ring_dist_cm   = 0.0f;
-                vision_status.ring_yaw_deg   = 0.0f;
-                s_ring_exit_lock             = 0U;
-                s_ring_open_cnt              = 0U;
-                s_ring_inner_cnt             = 0U;
-                s_ring_use_inner             = 0U;
-                s_ring_back_cm               = 0.0f;
+                cand_dir = 1;  /* 右环岛 */
             }
+        }
+
+        if (cand_dir != 0 && cand_dir == s_ring_cand_dir)
+        {
+            s_ring_cand_cnt++;
+        }
+        else if (cand_dir != 0)
+        {
+            s_ring_cand_dir = cand_dir;
+            s_ring_cand_cnt = 1U;
+        }
+        else
+        {
+            s_ring_cand_dir = 0;
+            s_ring_cand_cnt = 0U;
+        }
+
+        if (s_ring_cand_cnt >= 2U)
+        {
+            vision_status.ring_state     = VISION_RING_APPROACH;
+            vision_status.ring_dir       = s_ring_cand_dir;
+            vision_status.ring_enter_src = 0U;
+            vision_status.ring_dist_cm   = 0.0f;
+            vision_status.ring_yaw_deg   = 0.0f;
+            s_ring_exit_lock             = 0U;
+            s_ring_open_cnt              = 0U;
+            s_ring_inner_cnt             = 0U;
+            s_ring_use_inner             = 0U;
+            s_ring_back_cm               = 0.0f;
+            s_ring_cand_cnt              = 0U;
+            s_ring_cand_dir              = 0;
         }
     }
 
@@ -875,23 +892,30 @@ static uint8 Vision_UpdateRingStateMachine(void)
         /* 过出环口与内岛弧期间始终沿外侧直道行驶 */
         Vision_SelectSideMid((vision_status.ring_dir < 0) ? 0U : 1U);
 
-        /* 纯视觉防误入环：1A/1B/1C 任意阶段若双侧同时为长直道（str==11 连续 3 帧），说明在主直道而非环岛，立刻退环 */
+        /* 纯视觉防误入环：
+         * 1) 双侧同时为长直道（str==11 连续 3 帧）-> 主直道退环；
+         * 2) 外侧连续 3 帧不再是直道（!outer_straight）-> 普通 90° 弯秒退，防误减速 */
         {
             static uint8 s_both_str_cnt = 0U;
-            if (vision_status.left_straight && vision_status.right_straight)
+            static uint8 s_outer_curve_cnt = 0U;
+            uint8 outer_straight = (vision_status.ring_dir < 0)
+                                       ? vision_status.right_straight
+                                       : vision_status.left_straight;
+
+            if (vision_status.left_straight && vision_status.right_straight) s_both_str_cnt++;
+            else s_both_str_cnt = 0U;
+
+            if (!outer_straight) s_outer_curve_cnt++;
+            else s_outer_curve_cnt = 0U;
+
+            if (s_both_str_cnt >= 3U || s_outer_curve_cnt >= 3U)
             {
-                if (++s_both_str_cnt >= 3U)
-                {
-                    s_both_str_cnt           = 0U;
-                    vision_status.ring_state = VISION_RING_NONE;
-                    vision_status.ring_dir   = 0;
-                    s_ring_use_inner         = 0U;
-                    return 0U;
-                }
-            }
-            else
-            {
-                s_both_str_cnt = 0U;
+                s_both_str_cnt           = 0U;
+                s_outer_curve_cnt        = 0U;
+                vision_status.ring_state = VISION_RING_NONE;
+                vision_status.ring_dir   = 0;
+                s_ring_use_inner         = 0U;
+                return 0U;
             }
         }
 
