@@ -125,13 +125,30 @@ int main(void)
             float aim_x, aim_y;
             Vision_Process(gray_image);
 
-            /* 逆透视纯跟踪：按物理预瞄距离 LOOK(cm) 在逆透视中线上选点，丢线则保持上一帧舵机 */
-            if (Vision_GetIpmAimPoint((float)IMG_W * 0.5f,
-                                      (float)IMG_H + STEER_ORIGIN_Y_OFFSET,
-                                      (float)steer_pd.lookahead_row,
-                                      &aim_x, &aim_y))
+            /* 动态预瞄：以 LOOK 为低速/环内基准，随车速平滑拉远（直道高速稳前瞻，急弯/环内收近不切内界） */
             {
-                Steer_UpdatePurePursuit(aim_x, aim_y);
+                static float s_dyn_look = (float)STEER_LOOKAHEAD_ROW_DEF;
+                float base_look = (float)steer_pd.lookahead_row;
+                float tgt_look  = base_look;
+                if (vision_status.ring_state < VISION_RING_ENTER ||
+                    vision_status.ring_state > VISION_RING_EXIT)
+                {
+                    float v_avg = 0.5f * (motor_ctrl.speed_l_mps + motor_ctrl.speed_r_mps);
+                    if (v_avg > 1.0f)
+                    {
+                        tgt_look = base_look + 12.0f * (v_avg - 1.0f);
+                        if (tgt_look > base_look + 26.0f) tgt_look = base_look + 26.0f;
+                    }
+                }
+                s_dyn_look += 0.25f * (tgt_look - s_dyn_look);
+
+                if (Vision_GetIpmAimPoint((float)IMG_W * 0.5f,
+                                          (float)IMG_H + STEER_ORIGIN_Y_OFFSET,
+                                          s_dyn_look,
+                                          &aim_x, &aim_y))
+                {
+                    Steer_UpdatePurePursuit(aim_x, aim_y);
+                }
             }
 
             /* 每 2 帧用 DMA 发 1 次二值化+中线叠加图与 10 路环岛诊断波形给 ESP32（约 30 FPS） */

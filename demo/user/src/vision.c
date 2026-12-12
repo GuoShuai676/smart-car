@@ -754,6 +754,28 @@ void Vision_AddGyroYawDeg(float delta_deg)
     }
 }
 
+/* 三次贝塞尔曲线生成平滑入环/出环引导中线：P0(起点)->P1(车头切向)->P2(曲率过渡)->P3(目标点) */
+static void Vision_BuildCubicBezier(float x0, float y0,
+                                    float x1, float y1,
+                                    float x2, float y2,
+                                    float x3, float y3)
+{
+    int16 k;
+    vision_mid_ipm_num = 0;
+    for (k = 0; k <= 20 && vision_mid_ipm_num < VISION_IPM_MAX_PTS; k++)
+    {
+        float t  = (float)k * 0.05f;
+        float u  = 1.0f - t;
+        float b0 = u * u * u;
+        float b1 = 3.0f * u * u * t;
+        float b2 = 3.0f * u * t * t;
+        float b3 = t * t * t;
+        vision_mid_ipm[vision_mid_ipm_num][0] = b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3;
+        vision_mid_ipm[vision_mid_ipm_num][1] = b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3;
+        vision_mid_ipm_num++;
+    }
+}
+
 /* 选用指定侧中线到 vision_mid_ipm（use_left=1 选左中线，0 选右中线） */
 static void Vision_SelectSideMid(uint8 use_left)
 {
@@ -969,19 +991,12 @@ static uint8 Vision_UpdateRingStateMachine(void)
         else
         {
             float x0 = s_ring_entry_x0;
-            float y0 = 115.0f;
-            float x1 = 94.0f + ((vision_status.ring_dir < 0) ? -52.0f : 52.0f);
-            float y1 = 55.0f;
-            int16 k;
-
-            vision_mid_ipm_num = 0;
-            for (k = 0; k <= 20 && vision_mid_ipm_num < VISION_IPM_MAX_PTS; k++)
-            {
-                float t = (float)k * 0.05f;
-                vision_mid_ipm[vision_mid_ipm_num][0] = x0 + (x1 - x0) * t;
-                vision_mid_ipm[vision_mid_ipm_num][1] = y0 + (y1 - y0) * t;
-                vision_mid_ipm_num++;
-            }
+            float x3 = 94.0f + ((vision_status.ring_dir < 0) ? -52.0f : 52.0f);
+            /* 三次贝塞尔入环：P1 沿车头直行切向，P2 缓弯过渡到环内目标点 P3，消除舵机突打 */
+            Vision_BuildCubicBezier(x0, 115.0f,
+                                    x0, 92.0f,
+                                    x0 + 0.55f * (x3 - x0), 68.0f,
+                                    x3, 55.0f);
         }
 
         if (s_ring_use_inner == 0U)
@@ -1122,23 +1137,16 @@ static uint8 Vision_UpdateRingStateMachine(void)
             float exit_dx = (s_ring_loop_dx_cnt >= 5U)
                                 ? (s_ring_loop_dx_sum / (float)s_ring_loop_dx_cnt)
                                 : 46.0f;
-            float x0 = 94.0f;
-            float y0 = 115.0f;
-            float x1;
-            float y1 = 55.0f;
-            int16 k;
+            float x3;
 
             if (exit_dx < 24.0f) exit_dx = 24.0f;
             if (exit_dx > 68.0f) exit_dx = 68.0f;
-            x1 = 94.0f + ((vision_status.ring_dir < 0) ? -exit_dx : exit_dx);
-            vision_mid_ipm_num = 0;
-            for (k = 0; k <= 20 && vision_mid_ipm_num < VISION_IPM_MAX_PTS; k++)
-            {
-                float t = (float)k * 0.05f;
-                vision_mid_ipm[vision_mid_ipm_num][0] = x0 + (x1 - x0) * t;
-                vision_mid_ipm[vision_mid_ipm_num][1] = y0 + (y1 - y0) * t;
-                vision_mid_ipm_num++;
-            }
+            x3 = 94.0f + ((vision_status.ring_dir < 0) ? -exit_dx : exit_dx);
+            /* 三次贝塞尔出环：按本环自测曲率平滑过渡出环缺口 */
+            Vision_BuildCubicBezier(94.0f, 115.0f,
+                                    94.0f, 92.0f,
+                                    94.0f + 0.55f * (x3 - 94.0f), 68.0f,
+                                    x3, 55.0f);
         }
 
         if (s_ring_use_inner == 0U)
