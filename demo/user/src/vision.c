@@ -1142,10 +1142,10 @@ static uint8 Vision_UpdateRingStateMachine(void)
             if (exit_dx < 24.0f) exit_dx = 24.0f;
             if (exit_dx > 68.0f) exit_dx = 68.0f;
             x3 = 94.0f + ((vision_status.ring_dir < 0) ? -exit_dx : exit_dx);
-            /* 三次贝塞尔出环：按本环自测曲率平滑过渡出环缺口 */
+            /* 三次贝塞尔出环：车刚出环内圆弧，P1/P2 延续本环曲率切向（0.40/0.75），保证 50cm 预瞄角稳在 ~24.5° 不飘出外沿 */
             Vision_BuildCubicBezier(94.0f, 115.0f,
-                                    94.0f, 92.0f,
-                                    94.0f + 0.55f * (x3 - 94.0f), 68.0f,
+                                    94.0f + 0.40f * (x3 - 94.0f), 95.0f,
+                                    94.0f + 0.75f * (x3 - 94.0f), 75.0f,
                                     x3, 55.0f);
         }
 
